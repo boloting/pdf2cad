@@ -9,7 +9,7 @@ import pytest
 from drawings import Page
 from pdf2cad import measure
 from pdf2cad.cli import main
-from pdf2cad.convert import Options, convert_bytes
+from pdf2cad.convert import Options, convert_bytes, _separate_maps, _view_title
 from pdf2cad.discipline import classify_strings, policy_for
 from pdf2cad.model import Drawing, Line, Shape, Style
 from pdf2cad.pagecheck import classify_page
@@ -250,3 +250,23 @@ def test_provenance_block_is_in_the_dxf():
     assert frames
     tags = list(frames[0].get_xdata("PDF2CAD"))
     assert any(t.value == "建筑" for t in tags)
+
+
+def test_truncated_title_loses_to_the_whole_line():
+    """A caption OCR splits on a column line must not beat the line read whole."""
+    cut = "消防疏散图(6,8层位于防火分区5；10层位于防火分区6;"
+    whole = "6,8,10,12层消防疏散图(6,8层位于防火分区5；10层位于防火分区6；12层位于防火分区7)"
+    assert _view_title([cut, "12层位于防火分区7)", "6,8,10,", whole]) == whole
+    assert _view_title(["4层消防疏散图（4层位于防火分区3）", "注：见图名"]) == "4层消防疏散图（4层位于防火分区3）"
+
+
+def test_same_scale_views_share_one_map():
+    from pdf2cad.views import View
+    views = [
+        View(1, (0, 0, 10, 10), (0, 0, 10, 10), scale=150),
+        View(2, (20, 0, 30, 10), (20, 0, 30, 10), scale=150),
+    ]
+    assert _separate_maps(views, 150) is False
+    views[1].scale = 20
+    assert _separate_maps(views, 150) is True
+

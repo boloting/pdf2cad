@@ -236,10 +236,12 @@ def convert_page(doc: pymupdf.Document, opts: Options) -> Result:
 
     regions = segment(d)
     extra_strings: list[str] = []
+    captions: dict[int, list[str]] = {}
     allow_crop = opts.ocr is not False and ocrtext.available() and not checked.refuse
     if allow_crop:
         extra_strings.extend(_ocr_quiet_regions(page, d, regions))
-    sheet_cls, view_list = _classify(d, regions.views, regions.title_blocks, extra_strings)
+        captions = _caption_lines(page, regions.views)
+    sheet_cls, view_list = _classify(d, regions.views, regions.title_blocks, extra_strings, captions)
     pol = policy_for(sheet_cls)
 
     fit = detect_scale(d)
@@ -256,17 +258,22 @@ def convert_page(doc: pymupdf.Document, opts: Options) -> Result:
 
     # Fit-to-page PDFs carry plotting noise on every vertex; redraw geometry to the labels.
     check: dict = {}
-    multi = pol.per_view and len(view_list) >= 2
+    # Same-scale plans share column lines. A separate map per view shifts a
+    # column by a few millimetres, so a dimension end in one plan no longer
+    # meets the geometry (and wall thicknesses leave the 10 mm module).
+    # Split the map only when a view really has its own scale.
+    split_maps = pol.per_view and _separate_maps(view_list, scale)
     if d.linear_dims and fit and fit > 0 and scale > 0:
         use_fit = fit
         if pol.snap_mode == "none":
             info = rectify.rectify(d, use_fit, scale, snap_mode="none")
-        elif multi:
+        elif split_maps:
             info = rectify.rectify(
                 d, use_fit, scale, regions=[v.bbox for v in view_list],
                 wall_snap=pol.wall_snap, snap_mode=pol.snap_mode, door_logic=pol.door_logic,
             )
-        elif pol.name == "legacy":
+        elif pol.name == "legacy" or (pol.snap_mode == "all" and pol.wall_snap is not False):
+            # One map for the whole sheet, including several plans at the same scale.
             info = rectify.rectify(d, use_fit, scale)
         else:
             info = rectify.rectify(
@@ -286,7 +293,7 @@ def convert_page(doc: pymupdf.Document, opts: Options) -> Result:
                 if abs(fit / scale - 1) > 1e-6 else ""
             )
             walls = info["residuals"].get("walls", {}).get("snapped", 0)
-            scope = "各视图分别" if multi else ""
+            scope = "各视图分别" if split_maps else ""
             warnings.append(
                 head + f"已用 {n_used} 条互相一致的正交标注把轴线和墙线{scope}重绘到标注尺寸（模型单位毫米），"
                 + (f"并把 {walls} 处墙面对齐到整 10 毫米的墙厚，" if walls else "")
@@ -467,12 +474,50 @@ def _park_text(d: Drawing, text: str, box) -> None:
 _NAME = re.compile(r"(平面图|立面图|剖面图|疏散图|大样图|详图|总平面图|系统图|门窗表)")
 
 
+def _separate_maps(views: list[View], scale: float) -> bool:
+    """True when views are large enough to disagree and do not share one scale."""
+    if len(views) < 2 or not scale:
+        return False
+    own = [v.scale for v in views if v.scale and abs(v.scale / scale - 1.0) > 0.02]
+    return len(own) > 0
+
+
+def _caption_band(v: View) -> tuple[float, float, float, float]:
+    """The strip under a plan, where the view name is usually written."""
+    x0 = min(v.bbox[0], v.core[0]) - 20.0
+    x1 = max(v.bbox[2], v.core[2]) + 20.0
+    return (x0, v.core[1] - 48.0, x1, v.core[1] + 8.0)
+
+
+def _caption_lines(page, views: list[View]) -> dict[int, list[str]]:
+    """Read each view name from the sheet pixels, so a line the glyph OCR split is whole."""
+    out: dict[int, list[str]] = {}
+    for v in views:
+        band = _caption_band(v)
+        if band[2] - band[0] < 20 or band[3] - band[1] < 8:
+            continue
+        try:
+            clip = paper_bbox_to_clip(page, band) & page.rect
+        except Exception:
+            continue
+        if clip.is_empty or clip.width < 12 or clip.height < 8:
+            continue
+        lines = [t for t in ocr_clip_strings(page, clip) if t]
+        if lines:
+            out[v.index] = lines
+    return out
+
+
+def _balanced(text: str) -> bool:
+    return text.count("（") + text.count("(") == text.count("）") + text.count(")")
+
+
 def _view_title(texts: list[str]) -> str:
-    """The drawing name, not a note that merely mentions the drawing."""
+    """The drawing name, not a note or a fragment cut off in the middle."""
     ranked = []
     for raw in texts:
         s = " ".join(raw.split())
-        if not _CJK.search(s) or len(s) > 90 or s.startswith("注"):
+        if not _CJK.search(s) or len(s) > 100 or s.startswith("注"):
             continue
         if "见图" in s or s.startswith("说明"):
             continue
@@ -486,14 +531,16 @@ def _view_title(texts: list[str]) -> str:
             score += 2
         if len(s) <= 28:
             score += 1
-        ranked.append((score, -len(s), s))
+        if not _balanced(s) or s.endswith((";", "；", ",", "，", "、", "(", "（")):
+            score -= 6
+        ranked.append((score, len(s), s))
     if not ranked:
         return ""
     ranked.sort(reverse=True)
     return ranked[0][2]
 
 
-def _classify(d: Drawing, views: list[View], title_blocks, extra: list[str]):
+def _classify(d: Drawing, views: list[View], title_blocks, extra: list[str], captions: dict[int, list[str]] | None = None):
     geo = geometry_features(d)
     title_txt = [t.text for t in d.texts if any(_in_box(t.center, b) for b in title_blocks)]
     title_txt += extra
@@ -502,6 +549,7 @@ def _classify(d: Drawing, views: list[View], title_blocks, extra: list[str]):
     sheet = merge_classification(sheet, body)
     for v in views:
         local_txt = [t.text for t in d.texts if _in_box(t.center, v.bbox)]
+        local_txt += list((captions or {}).get(v.index, []))
         local = classify_strings(local_txt, None, weight=1)
         merged = merge_classification(sheet, local)
         v.discipline = merged.discipline
