@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import math
+import re
 from typing import Callable
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
@@ -14,9 +15,15 @@ from ezdxf.document import Drawing as DXFDocument
 
 from . import axes, blocks, dims, hatch, ocrtext, rectify
 from .dims import parse_value
+from .discipline import (
+    classify_strings, geometry_features, merge_classification, ocr_clip_strings,
+    paper_bbox_to_clip, policy_for,
+)
 from .extract import extract_page
 from .geom import dot, line_angle
-from .model import COMMON_SCALES, Drawing, Line, Shape, Style
+from .model import COMMON_SCALES, Bezier, Drawing, Line, Shape, Style
+from .pagecheck import classify_page
+from .views import View, segment
 from .writer import DIM_REVIEW_LAYER, Writer
 
 
@@ -51,6 +58,12 @@ class Report:
     warnings: list[str] = field(default_factory=list)
     # Dimension-true redraw: flagged labels and residuals (model units are millimetres).
     dimension_check: dict = field(default_factory=dict)
+    # v1.5 page kind, provenance, and per-view discipline.
+    page_check: dict = field(default_factory=dict)
+    provenance: str = "PDF-derived, not original CAD"
+    conversion_loss: list[str] = field(default_factory=list)
+    sheet: dict = field(default_factory=dict)
+    views: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -167,16 +180,14 @@ def convert_page(doc: pymupdf.Document, opts: Options) -> Result:
     consumed: set[int] = set()
     used_texts: set[int] = set()
     warnings: list[str] = []
+    checked = classify_page(page)
+    warnings.extend(checked.warnings)
 
-    if not d.shapes and not d.texts:
-        warnings.append("这一页没有矢量路径或文字对象，可能是扫描件或图片，无法转换。")
-    if d.shapes and not d.texts:
+    if d.shapes and len(d.texts) < 3:
         if opts.ocr is False or not ocrtext.available():
             warnings.append("页面里没有文字对象。如果图上能看到文字，说明导出时文字被转成了轮廓，只能作为图形保留。")
         else:
             warnings.append("页面里没有文字对象，图上的文字是转曲的轮廓或笔画，已尝试用文字识别还原。")
-    if page.get_images():
-        warnings.append("页面含有位图图片，图片内容不会被转换。")
 
     axes.polygons_to_circles(d, consumed)
     # Before dimensions, which would take single dashes of an axis as extension lines.
@@ -223,6 +234,16 @@ def convert_page(doc: pymupdf.Document, opts: Options) -> Result:
     if opts.blocks:
         blocks.recognize(d, consumed)
 
+    regions = segment(d)
+    extra_strings: list[str] = []
+    captions: dict[int, list[str]] = {}
+    allow_crop = opts.ocr is not False and ocrtext.available() and not checked.refuse
+    if allow_crop:
+        extra_strings.extend(_ocr_quiet_regions(page, d, regions))
+        captions = _caption_lines(page, regions.views)
+    sheet_cls, view_list = _classify(d, regions.views, regions.title_blocks, extra_strings, captions)
+    pol = policy_for(sheet_cls)
+
     fit = detect_scale(d)
     if opts.scale and opts.scale > 0:
         scale, source = float(opts.scale), "manual"
@@ -237,28 +258,63 @@ def convert_page(doc: pymupdf.Document, opts: Options) -> Result:
 
     # Fit-to-page PDFs carry plotting noise on every vertex; redraw geometry to the labels.
     check: dict = {}
+    # Same-scale plans share column lines. A separate map per view shifts a
+    # column by a few millimetres, so a dimension end in one plan no longer
+    # meets the geometry (and wall thicknesses leave the 10 mm module).
+    # Split the map only when a view really has its own scale.
+    split_maps = pol.per_view and _separate_maps(view_list, scale)
     if d.linear_dims and fit and fit > 0 and scale > 0:
-        info = rectify.rectify(d, fit, scale)
+        use_fit = fit
+        if pol.snap_mode == "none":
+            info = rectify.rectify(d, use_fit, scale, snap_mode="none")
+        elif split_maps:
+            info = rectify.rectify(
+                d, use_fit, scale, regions=[v.bbox for v in view_list],
+                wall_snap=pol.wall_snap, snap_mode=pol.snap_mode, door_logic=pol.door_logic,
+            )
+        elif pol.name == "legacy" or (pol.snap_mode == "all" and pol.wall_snap is not False):
+            # One map for the whole sheet, including several plans at the same scale.
+            info = rectify.rectify(d, use_fit, scale)
+        else:
+            info = rectify.rectify(
+                d, use_fit, scale, wall_snap=pol.wall_snap,
+                snap_mode=pol.snap_mode, door_logic=pol.door_logic,
+            )
         check = {k: info[k] for k in ("conflicts", "residuals", "stations_x", "stations_y")}
+        k_fit = use_fit / scale
+        for v in view_list:
+            v.bbox = tuple(c * k_fit for c in v.bbox)
+            v.core = tuple(c * k_fit for c in v.core)
+        regions.title_blocks = [tuple(c * k_fit for c in b) for b in regions.title_blocks]
         n_used = info["horiz"] + info["vert"]
         if n_used:
             head = (
                 f"PDF 按“适合纸张”打印后量得约 1:{fit:g}，图签比例是 1:{scale:g}，已按 1:{scale:g} 复原。"
                 if abs(fit / scale - 1) > 1e-6 else ""
             )
-            walls = info["residuals"]["walls"]["snapped"]
+            walls = info["residuals"].get("walls", {}).get("snapped", 0)
+            scope = "各视图分别" if split_maps else ""
             warnings.append(
-                head + f"已用 {n_used} 条互相一致的正交标注把轴线和墙线重绘到标注尺寸（模型单位毫米），"
+                head + f"已用 {n_used} 条互相一致的正交标注把轴线和墙线{scope}重绘到标注尺寸（模型单位毫米），"
                 + (f"并把 {walls} 处墙面对齐到整 10 毫米的墙厚，" if walls else "")
                 + "在 CAD 里量到的长度与图上标注一致。"
             )
-        elif abs(fit / scale - 1) > 1e-6:
+        elif abs(fit / scale - 1) > 1e-6 and pol.snap_mode != "none":
             warnings.append(
                 f"按标注数值反推出的比例是 1:{fit:g}，不是标准比例，PDF 可能是缩放打印的（例如“适合纸张”）。"
                 f"已按图签比例 1:{scale:g} 输出。"
             )
+        elif pol.snap_mode == "none" and abs(fit / scale - 1) > 1e-6:
+            warnings.append(f"说明或表格按 1:{scale:g} 放置，没有改动图线。")
         if info["conflicts"]:
             warnings.append(_conflict_warning(info["conflicts"]))
+    names = [v.title for v in view_list if v.title]
+    warnings.append(
+        f"专业 {sheet_cls.discipline}，图别 {sheet_cls.sheet_type}"
+        f"（置信度 {sheet_cls.confidence:.0%}），视图 {len(view_list)} 个"
+        + (f"：{'、'.join(names)}" if names else "")
+        + "。"
+    )
     if ocr_counts and ocr_counts["text"]:
         msg = f"用文字识别把 {ocr_counts['text']} 处转曲文字还原成了可编辑文字。"
         if ocr_counts["review"]:
@@ -281,6 +337,25 @@ def convert_page(doc: pymupdf.Document, opts: Options) -> Result:
         warnings.append("PDF 没有图层信息，已按颜色和线宽分层，标注、文字、填充各自单独成层。")
     if dup:
         warnings.append(f"去掉了 {dup} 条完全重叠的重复线。")
+
+    losses = list(checked.losses)
+    if checked.counts.get("text_chars", 0) < 8 and d.shapes:
+        if opts.ocr is False or not ocrtext.available():
+            losses.append("转曲文字未还原")
+        else:
+            losses.append("转曲文字仅部分经 OCR 还原，未识别的轮廓仍是图形")
+    n_spline = sum(1 for s in d.shapes if any(isinstance(g, Bezier) for g in s.segs))
+    if n_spline:
+        losses.append(f"未拟合的曲线保留为样条（{n_spline} 条）")
+    losses.append("标注与几何没有关联（由 PDF 重建，不是原始 CAD）")
+    for v in view_list:
+        if v.scale is None and source != "default":
+            v.scale = scale
+    d.provenance = "PDF-derived, not original CAD"
+    d.conversion_loss = losses
+    d.page_meta = checked.to_dict()
+    d.sheet_meta = {**sheet_cls.to_dict(), "policy": pol.name}
+    d.view_meta = [v.to_dict() for v in view_list]
 
     w = Writer(d, scale, layer_by_type=not d.has_pdf_layers)
     dxf = w.write(consumed, used_texts)
@@ -307,6 +382,8 @@ def convert_page(doc: pymupdf.Document, opts: Options) -> Result:
         pdf_layers=d.has_pdf_layers, layers=sorted(l.dxf.name for l in dxf.layers),
         entities=dict(sorted(entities.items())), recognized=recognized,
         block_names=[b.name for b in d.blocks], warnings=warnings, dimension_check=check,
+        page_check=d.page_meta, provenance=d.provenance, conversion_loss=list(d.conversion_loss),
+        sheet=d.sheet_meta, views=list(d.view_meta),
     )
     return Result(dxf, report, d)
 
@@ -339,3 +416,157 @@ def convert_file(path: str, opts: Options | None = None) -> Result:
     opts = opts or Options()
     with pymupdf.open(path) as doc:
         return convert_page(doc, opts)
+
+
+_CJK = re.compile(r"[\u4e00-\u9fff]")
+_TITLE = re.compile(r"平面|立面|剖面|大样|详图|疏散|系统|说明|目录|总平面|图")
+
+
+def _cjk_in(texts, box=None) -> int:
+    n = 0
+    for t in texts:
+        if box is not None and not _in_box(t.center, box):
+            continue
+        n += len(_CJK.findall(t.text))
+    return n
+
+
+def _in_box(p, box) -> bool:
+    return box[0] <= p[0] <= box[2] and box[1] <= p[1] <= box[3]
+
+
+def _ocr_quiet_regions(page, d: Drawing, regions) -> list[str]:
+    """Title-block and view-caption crops, only where page OCR left no Chinese."""
+    found: list[str] = []
+    boxes = list(regions.title_blocks)
+    for v in regions.views:
+        # The band under the wall core is where the view name usually sits.
+        band = (v.bbox[0], v.bbox[1], v.bbox[2], min(v.core[1] + 6.0, v.bbox[3]))
+        if band[3] - band[1] >= 8:
+            boxes.append(band)
+    for box in boxes:
+        if _cjk_in(d.texts, box) >= 4:
+            continue
+        try:
+            clip = paper_bbox_to_clip(page, box) & page.rect
+        except Exception:
+            continue
+        if clip.is_empty or clip.width < 12 or clip.height < 12:
+            continue
+        for text in ocr_clip_strings(page, clip):
+            found.append(text)
+            if _TITLE.search(text) and _cjk_in(d.texts, box) < 2:
+                _park_text(d, text, box)
+    return found
+
+
+def _park_text(d: Drawing, text: str, box) -> None:
+    from .model import TextItem
+    cy = (box[1] + box[3]) / 2
+    d.texts.append(TextItem(
+        text=text[:80], insert=(box[0] + 1.5, cy), height=3.0, rotation=0.0,
+        layer=None, color=(0.1, 0.1, 0.1), font="ocr",
+        bbox=(box[0], cy - 1.5, min(box[2], box[0] + 80), cy + 1.5),
+        width=min(70.0, 3.0 * max(1, len(text))), id=len(d.texts),
+    ))
+
+
+_NAME = re.compile(r"(平面图|立面图|剖面图|疏散图|大样图|详图|总平面图|系统图|门窗表)")
+
+
+def _separate_maps(views: list[View], scale: float) -> bool:
+    """True when views are large enough to disagree and do not share one scale."""
+    if len(views) < 2 or not scale:
+        return False
+    own = [v.scale for v in views if v.scale and abs(v.scale / scale - 1.0) > 0.02]
+    return len(own) > 0
+
+
+def _caption_band(v: View) -> tuple[float, float, float, float]:
+    """The strip under a plan, where the view name is usually written."""
+    x0 = min(v.bbox[0], v.core[0]) - 20.0
+    x1 = max(v.bbox[2], v.core[2]) + 20.0
+    return (x0, v.core[1] - 48.0, x1, v.core[1] + 8.0)
+
+
+def _caption_lines(page, views: list[View]) -> dict[int, list[str]]:
+    """Read each view name from the sheet pixels, so a line the glyph OCR split is whole."""
+    out: dict[int, list[str]] = {}
+    for v in views:
+        band = _caption_band(v)
+        if band[2] - band[0] < 20 or band[3] - band[1] < 8:
+            continue
+        try:
+            clip = paper_bbox_to_clip(page, band) & page.rect
+        except Exception:
+            continue
+        if clip.is_empty or clip.width < 12 or clip.height < 8:
+            continue
+        lines = [t for t in ocr_clip_strings(page, clip) if t]
+        if lines:
+            out[v.index] = lines
+    return out
+
+
+def _balanced(text: str) -> bool:
+    return text.count("（") + text.count("(") == text.count("）") + text.count(")")
+
+
+def _view_title(texts: list[str]) -> str:
+    """The drawing name, not a note or a fragment cut off in the middle."""
+    ranked = []
+    for raw in texts:
+        s = " ".join(raw.split())
+        if not _CJK.search(s) or len(s) > 100 or s.startswith("注"):
+            continue
+        if "见图" in s or s.startswith("说明"):
+            continue
+        m = _NAME.search(s)
+        if not m:
+            continue
+        score = 0
+        if "疏散图" in s or s.endswith(m.group(1)):
+            score += 4
+        if re.search(r"\d+\s*层|一层|二层|三层|地下|首层", s):
+            score += 2
+        if len(s) <= 28:
+            score += 1
+        if not _balanced(s) or s.endswith((";", "；", ",", "，", "、", "(", "（")):
+            score -= 6
+        ranked.append((score, len(s), s))
+    if not ranked:
+        return ""
+    ranked.sort(reverse=True)
+    return ranked[0][2]
+
+
+def _classify(d: Drawing, views: list[View], title_blocks, extra: list[str], captions: dict[int, list[str]] | None = None):
+    geo = geometry_features(d)
+    title_txt = [t.text for t in d.texts if any(_in_box(t.center, b) for b in title_blocks)]
+    title_txt += extra
+    sheet = classify_strings(title_txt, geo, weight=2 if title_txt else 1)
+    body = classify_strings([t.text for t in d.texts] + extra, None, weight=1)
+    sheet = merge_classification(sheet, body)
+    for v in views:
+        local_txt = [t.text for t in d.texts if _in_box(t.center, v.bbox)]
+        local_txt += list((captions or {}).get(v.index, []))
+        local = classify_strings(local_txt, None, weight=1)
+        merged = merge_classification(sheet, local)
+        v.discipline = merged.discipline
+        v.sheet_type = merged.sheet_type if local.sheet_score >= 4 else sheet.sheet_type
+        v.scale = local.scale or sheet.scale
+        v.confidence = merged.confidence
+        v.evidence = merged.evidence[:8]
+        v.title = _view_title(local_txt)
+        if not v.title and len(views) == 1:
+            v.title = _view_title(title_txt)
+        if sheet.sheet_type != "其他" and local.sheet_score < 4:
+            v.sheet_type = sheet.sheet_type
+        if local.discipline_score < 3:
+            v.discipline = sheet.discipline
+            v.confidence = sheet.confidence
+    if not views:
+        box = (0.0, 0.0, d.width, d.height)
+        views = [View(1, box, box, scale=sheet.scale, discipline=sheet.discipline,
+                      sheet_type=sheet.sheet_type, confidence=sheet.confidence, evidence=sheet.evidence)]
+    return sheet, views

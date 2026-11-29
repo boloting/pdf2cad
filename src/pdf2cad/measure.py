@@ -47,9 +47,55 @@ def check(doc) -> dict:
     dims = _dims(msp)
     gap = _geometry_gap(msp)
     out["dimensions"] = _dim_stats(dims)
-    out["axes"] = _axis_stats(msp, dims, gap)
-    out["walls"] = _wall_stats(msp)
     out["dimension_ends"] = _end_stats(dims, gap)
+    out["walls"] = _wall_stats(msp)
+    views = _read_views(msp)
+    if len(views) >= 2:
+        out["axes_across_sheet"] = _axis_stats(msp, dims, gap)
+        per = []
+        spacings = []
+        count = 0
+        spread = 0.0
+        off_axis = 0
+        for v in views:
+            dims_v = [d for d in dims if _mid_in(d, v["bbox"])]
+            ax = _axis_stats(msp, dims_v, gap, v["bbox"])
+            entry = {k: v[k] for k in ("index", "title", "discipline", "sheet_type", "scale", "confidence", "evidence")}
+            entry["bbox"] = [round(c, 1) for c in v["bbox"]]
+            entry["dimensions"] = _dim_stats(dims_v)
+            entry["dimension_ends"] = _end_stats(dims_v, gap)
+            entry["axes"] = ax
+            entry["walls"] = _wall_stats(msp, v["bbox"])
+            per.append(entry)
+            spacings.extend(ax["spacings"])
+            count += ax["count"]
+            spread = max(spread, ax["same_axis_spread_max"])
+            off_axis += ax["spacings_with_dim_end_off_axis"]
+        checked = [r["residual"] for r in spacings if "residual" in r]
+        out["axes"] = {
+            "count": count,
+            "spacings": spacings,
+            "spacings_labeled": len(checked),
+            "spacings_exact": sum(1 for val in checked if val < 0.005),
+            "spacing_max_residual": round(max(checked), 3) if checked else 0.0,
+            "same_axis_spread_max": round(spread, 3),
+            "spacings_with_dim_end_off_axis": off_axis,
+            "per_view": True,
+        }
+        out["views"] = per
+    else:
+        out["axes"] = _axis_stats(msp, dims, gap)
+        out["views"] = []
+        if views:
+            v = views[0]
+            out["views"] = [{
+                **{k: v[k] for k in ("index", "title", "discipline", "sheet_type", "scale", "confidence", "evidence")},
+                "bbox": [round(c, 1) for c in v["bbox"]],
+                "dimensions": out["dimensions"],
+                "dimension_ends": out["dimension_ends"],
+                "axes": out["axes"],
+                "walls": out["walls"],
+            }]
     return out
 
 
@@ -79,6 +125,7 @@ def _dims(msp) -> list[dict]:
             "measured": float(measured), "label": label, "text": raw, "live": live,
             "review": e.dxf.layer == DIM_REVIEW_LAYER, "layer": e.dxf.layer, "axis": axis,
             "ends": (p1[axis], p2[axis]) if axis is not None else None,
+            "p1": (float(p1.x), float(p1.y)), "p2": (float(p2.x), float(p2.y)),
         })
     return rows
 
@@ -153,6 +200,55 @@ def _end_stats(dims: list[dict], gap) -> dict:
     }
 
 
+def _point_in(p, bbox) -> bool:
+    return bbox[0] <= p[0] <= bbox[2] and bbox[1] <= p[1] <= bbox[3]
+
+
+def _mid_in(dim: dict, bbox) -> bool:
+    if "p1" not in dim:
+        return False
+    return _point_in(((dim["p1"][0] + dim["p2"][0]) / 2, (dim["p1"][1] + dim["p2"][1]) / 2), bbox)
+
+
+def _seg_in_bbox(a, b, bbox) -> bool:
+    x0, y0, x1, y1 = bbox
+    sx0, sx1 = sorted((a[0], b[0]))
+    sy0, sy1 = sorted((a[1], b[1]))
+    return sx1 >= x0 and sx0 <= x1 and sy1 >= y0 and sy0 <= y1
+
+
+def _read_views(msp) -> list[dict]:
+    """View frames written by the converter: layer PDF_视图 plus PDF2CAD xdata."""
+    found = []
+    for e in msp.query("LWPOLYLINE"):
+        if e.dxf.layer != "PDF_视图":
+            continue
+        try:
+            tags = list(e.get_xdata("PDF2CAD"))
+        except Exception:
+            tags = []
+        strings = [t.value for t in tags if t.code == 1000 and t.value != "PDF2CAD_VIEW"]
+        ints = [t.value for t in tags if t.code == 1070]
+        doubles = [float(t.value) for t in tags if t.code == 1040]
+        pts = [(p[0], p[1]) for p in e.get_points("xy")]
+        if len(pts) < 2:
+            continue
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        found.append({
+            "index": int(ints[0]) if ints else len(found) + 1,
+            "title": strings[0] if strings and strings[0] != "-" else "",
+            "discipline": strings[1] if len(strings) > 1 else "",
+            "sheet_type": strings[2] if len(strings) > 2 else "",
+            "evidence": strings[3] if len(strings) > 3 and strings[3] != "-" else "",
+            "scale": doubles[0] if doubles else 0.0,
+            "confidence": round(doubles[1], 3) if len(doubles) > 1 else 0.0,
+            "bbox": (min(xs), min(ys), max(xs), max(ys)),
+        })
+    found.sort(key=lambda v: v["index"])
+    return found
+
+
 # -- axes --------------------------------------------------------------------------
 
 def _bubble_label(ins) -> str | None:
@@ -164,13 +260,15 @@ def _bubble_label(ins) -> str | None:
     return None
 
 
-def _axes(msp) -> dict[int, dict[str, list[float]]]:
+def _axes(msp, bbox=None) -> dict[int, dict[str, list[float]]]:
     """Axis label -> drawn positions, per measured axis (0 = vertical lines, positions in X)."""
     lines = []
     for e in msp.query("LINE"):
         if e.dxf.layer != AXIS_LAYER:
             continue
         a, b = e.dxf.start, e.dxf.end
+        if bbox is not None and not _seg_in_bbox((a.x, a.y), (b.x, b.y), bbox):
+            continue
         if abs(a.x - b.x) < 0.01:
             lines.append((0, a.x, (a.x, a.y), (b.x, b.y)))
         elif abs(a.y - b.y) < 0.01:
@@ -183,6 +281,8 @@ def _axes(msp) -> dict[int, dict[str, list[float]]]:
         if not label:
             continue
         c = ins.dxf.insert
+        if bbox is not None and not _point_in((c.x, c.y), bbox):
+            continue
         best = None
         for axis, pos, a, b in lines:
             gap = min(math.dist((c.x, c.y), a), math.dist((c.x, c.y), b))
@@ -193,11 +293,11 @@ def _axes(msp) -> dict[int, dict[str, list[float]]]:
     return out
 
 
-def _axis_stats(msp, dims: list[dict], gap) -> dict:
+def _axis_stats(msp, dims: list[dict], gap, bbox=None) -> dict:
     # One sheet may hold several plans that reuse the same axis labels: positions of a
     # label further apart than _SAME_AXIS are different axes.
     clusters: dict[int, list[tuple[str, list[float]]]] = {0: [], 1: []}
-    for axis, by_label in _axes(msp).items():
+    for axis, by_label in _axes(msp, bbox).items():
         for label, vals in by_label.items():
             vals = sorted(vals)
             group = [vals[0]]
@@ -256,24 +356,31 @@ def _axis_stats(msp, dims: list[dict], gap) -> dict:
 
 # -- walls -------------------------------------------------------------------------
 
-def _segments(msp, skip=(AXIS_LAYER, BUBBLE_LAYER)):
+def _segments(msp, skip=(AXIS_LAYER, BUBBLE_LAYER), bbox=None):
     for e in msp:
-        if e.dxf.layer in skip:
+        if e.dxf.layer in skip or e.dxf.layer in ("PDF_视图", "PDF_来源"):
             continue
         if e.dxftype() == "LINE":
-            yield e.dxf.layer, (e.dxf.start.x, e.dxf.start.y), (e.dxf.end.x, e.dxf.end.y)
+            a = (e.dxf.start.x, e.dxf.start.y)
+            b = (e.dxf.end.x, e.dxf.end.y)
+            if bbox is not None and not _seg_in_bbox(a, b, bbox):
+                continue
+            yield e.dxf.layer, a, b
         elif e.dxftype() == "LWPOLYLINE":
             pts = [(p[0], p[1], p[4]) for p in e.get_points("xyseb")]
             if e.closed:
                 pts.append(pts[0])
             for (x1, y1, bulge), (x2, y2, _b) in pairwise(pts):
-                if not bulge:
-                    yield e.dxf.layer, (x1, y1), (x2, y2)
+                if bulge:
+                    continue
+                if bbox is not None and not _seg_in_bbox((x1, y1), (x2, y2), bbox):
+                    continue
+                yield e.dxf.layer, (x1, y1), (x2, y2)
 
 
-def _wall_stats(msp) -> dict:
+def _wall_stats(msp, bbox=None) -> dict:
     faces: dict[tuple, list[tuple[float, float]]] = defaultdict(list)
-    for layer, a, b in _segments(msp):
+    for layer, a, b in _segments(msp, bbox=bbox):
         for axis in (0, 1):
             if abs(a[axis] - b[axis]) < 0.01:
                 lo, hi = sorted((a[1 - axis], b[1 - axis]))
@@ -356,6 +463,17 @@ def _print(r: dict) -> None:
         f"≤1.5 mm {w['within_1_5mm']} 对，差 >1.5 mm {w['off_more_than_1_5mm']} 对"
     )
     print("  常见墙厚: " + "，".join(f"{c['mm']} mm×{c['pairs']}" for c in w["common_thickness"]))
+    views = r.get("views") or []
+    if len(views) >= 2:
+        print(f"视图 {len(views)} 个（轴距按视图分开量，避免多张平面串在一起）:")
+        for v in views:
+            axv = v.get("axes") or {}
+            title = v.get("title") or "（无图名）"
+            print(
+                f"  视图{v.get('index')} {title} | {v.get('discipline')} | {v.get('sheet_type')} | "
+                f"1:{v.get('scale') or 0:g} | 置信度 {float(v.get('confidence') or 0):.0%} | "
+                f"有标注轴距 {axv.get('spacings_labeled', 0)} 个，一致 {axv.get('spacings_exact', 0)} 个"
+            )
 
 
 if __name__ == "__main__":
