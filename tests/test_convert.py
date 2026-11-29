@@ -107,7 +107,7 @@ def test_outlined_digits_chain_and_fit_to_page_scale():
     doc = reload(r)
     msp = doc.modelspace()
     # glyph strokes, ticks and the two row lines are all absorbed into the dimensions
-    assert len(msp.query("LWPOLYLINE")) == 0
+    assert len([e for e in msp.query("LWPOLYLINE") if e.dxf.layer != "PDF_视图"]) == 0
     assert len(msp.query("HATCH")) == 0
     measures = sorted(round(d.get_measurement()) for d in msp.query("DIMENSION"))
     assert measures == sorted(int(v) for v in hx + vy)

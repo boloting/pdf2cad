@@ -28,6 +28,7 @@ from statistics import median
 
 import numpy as np
 
+from .axes import AXIS_LAYER
 from .dims import parse_value
 from .geom import angle_diff, dist
 from .model import (
@@ -78,13 +79,38 @@ def intended_scale(fit: float) -> float | None:
     return None
 
 
-def rectify(d: Drawing, fit_scale: float, target_scale: float) -> dict:
+def rectify(
+    d: Drawing,
+    fit_scale: float,
+    target_scale: float,
+    *,
+    regions: list[tuple[float, float, float, float]] | None = None,
+    wall_snap: bool | None = None,
+    snap_mode: str = "all",
+    door_logic: bool = False,
+) -> dict:
     """Rewrite `d` in place to target_scale paper mm with dimension-true lengths.
 
     Flagged dimensions get ``review = True``. Returns counts, conflicts and residuals.
+
+    The defaults are the v1.4.0 path: one map for the whole sheet, wall faces snapped
+    to a whole 10 mm when the scale is 1:20 or smaller. ``regions`` (paper mm, y up)
+    gives each view its own axis solve. ``snap_mode="none"`` only applies the uniform
+    scale (notes and schedules). ``snap_mode="axes"`` moves dimensions and axis lines
+    and leaves pipes, ducts and symbols where they were drawn. ``door_logic`` keeps
+    door leaves out of the wall-thickness snap.
     """
     if fit_scale <= 0 or target_scale <= 0:
         return {"horiz": 0, "vert": 0, "conflicts": [], "residuals": {}}
+    if snap_mode == "none":
+        return _rectify_uniform(d, fit_scale, target_scale)
+    if regions and len(regions) >= 2:
+        return _rectify_regions(
+            d, fit_scale, target_scale, regions,
+            wall_snap=wall_snap, snap_mode=snap_mode, door_logic=door_logic,
+        )
+    if snap_mode == "axes":
+        return _rectify_axes(d, fit_scale, target_scale)
     _scale_drawing(d, fit_scale)
     hx = _solve_axis(d, 0, target_scale)
     hy = _solve_axis(d, 1, target_scale)
@@ -97,9 +123,11 @@ def rectify(d: Drawing, fit_scale: float, target_scale: float) -> dict:
     _place_dims(d, hy, 1)
     _transform_points(d, _snapper(hx["targets"], snap), _snapper(hy["targets"], snap))
     walls = {"pairs": 0, "snapped": 0}
-    if target_scale >= _WALL_MIN_SCALE:
+    # wall_snap None keeps the v1.4.0 rule (building scales only).
+    do_walls = target_scale >= _WALL_MIN_SCALE if wall_snap is None else wall_snap
+    if do_walls:
         for axis, info in ((0, hx), (1, hy)):
-            w = _snap_walls(d, axis, info["targets"])
+            w = _snap_walls(d, axis, info["targets"], door_logic=door_logic)
             walls["pairs"] += w["pairs"]
             walls["snapped"] += w["snapped"]
     conflicts = _describe_conflicts(d, hx, 0) + _describe_conflicts(d, hy, 1)
@@ -245,9 +273,11 @@ def dim_axis(dim: LinearDim) -> int | None:
     return None
 
 
-def _constraints(d: Drawing, axis: int) -> list[_Con]:
+def _constraints(d: Drawing, axis: int, only: set[int] | None = None) -> list[_Con]:
     out = []
     for n, dim in enumerate(d.linear_dims):
+        if only is not None and n not in only:
+            continue
         if dim_axis(dim) != axis:
             continue
         pv = parse_value(dim.text)
@@ -309,9 +339,9 @@ def _components(n: int, cons: list[_Con]) -> list[list[int]]:
     return list(groups.values())
 
 
-def _solve_axis(d: Drawing, axis: int, target: float) -> dict:
+def _solve_axis(d: Drawing, axis: int, target: float, only: set[int] | None = None) -> dict:
     """Arbitrate the labels on one axis and solve dimension-true station positions."""
-    cons = _constraints(d, axis)
+    cons = _constraints(d, axis, only)
     info: dict = {"tol": _CLUSTER_PAPER * target, "map": None, "constraints": 0, "stations": 0, "flagged": [], "kept": [],
                   "targets": [], "station_of": {}, "new": {}, "shift": []}
     if not cons:
@@ -520,14 +550,20 @@ def _snapper(targets: list[float], tol: float):
     return f
 
 
-def _transform_points(d: Drawing, fx, fy) -> None:
-    """Apply per-axis coordinate functions to geometry vertices (not to text)."""
+def _transform_points(d: Drawing, fx, fy, region=None) -> None:
+    """Apply per-axis coordinate functions to geometry vertices (not to text).
+
+    ``region`` limits the move to points inside that box, so one view's wall snap
+    cannot drag a coordinate that another view happens to share.
+    """
     if fx is None and fy is None:
         return
     fx = fx or (lambda v: v)
     fy = fy or (lambda v: v)
 
     def p(q):
+        if region is not None and not _inside(q, region, 0.8):
+            return q
         return (fx(q[0]), fy(q[1]))
 
     def seg(g):
@@ -553,7 +589,38 @@ def _transform_points(d: Drawing, fx, fy) -> None:
         b.center = p(b.center)
 
 
-def _snap_walls(d: Drawing, axis: int, anchors: list[float]) -> dict:
+def _inside(p, box, pad: float = 0.0) -> bool:
+    return box[0] - pad <= p[0] <= box[2] + pad and box[1] - pad <= p[1] <= box[3] + pad
+
+
+def _door_arcs(d: Drawing) -> list[Arc]:
+    arcs = []
+    for s in d.shapes:
+        for g in s.segs:
+            if isinstance(g, Arc) and 450.0 <= g.radius <= 1800.0 and 50.0 <= abs(g.sweep) <= 140.0:
+                arcs.append(g)
+    return arcs
+
+
+def _is_door_leaf(g: Line, arcs: list[Arc]) -> bool:
+    """A door leaf in plan: a short line with one end on a quarter-circle swing."""
+    if not 450.0 <= g.length <= 1800.0:
+        return False
+    for arc in arcs:
+        for p in (arc.start(), arc.end()):
+            if dist(g.a, p) <= 4.0 or dist(g.b, p) <= 4.0:
+                return True
+    return False
+
+
+def _snap_walls(
+    d: Drawing,
+    axis: int,
+    anchors: list[float],
+    *,
+    region=None,
+    door_logic: bool = False,
+) -> dict:
     """Snap parallel faces of the same line style onto whole-10 mm thicknesses.
 
     axis 0 handles faces of constant X (thickness measured in X). A face on a
@@ -562,12 +629,18 @@ def _snap_walls(d: Drawing, axis: int, anchors: list[float]) -> dict:
     """
     faces: dict[tuple, list[tuple[float, float]]] = defaultdict(list)
     exact: dict[tuple, float] = {}
+    arcs = _door_arcs(d) if door_logic else []
     for s in d.shapes:
         if not s.stroke or s.style.dashes:
             continue
         key = (s.style.layer, s.style.color, round(s.style.width, 4))
         for g in s.segs:
             if not isinstance(g, Line) or abs(g.a[axis] - g.b[axis]) > 0.05:
+                continue
+            if door_logic and _is_door_leaf(g, arcs):
+                continue
+            mid = ((g.a[0] + g.b[0]) / 2, (g.a[1] + g.b[1]) / 2)
+            if region is not None and not _inside(mid, region, 1.0):
                 continue
             lo, hi = sorted((g.a[1 - axis], g.b[1 - axis]))
             if hi - lo >= _WALL_MIN_LEN:
@@ -624,7 +697,7 @@ def _snap_walls(d: Drawing, axis: int, anchors: list[float]) -> dict:
                 return moves[keys[k]]
             return v
 
-        _transform_points(d, f if axis == 0 else None, f if axis == 1 else None)
+        _transform_points(d, f if axis == 0 else None, f if axis == 1 else None, region)
     return {"pairs": pairs, "snapped": len(moves)}
 
 
@@ -687,3 +760,298 @@ def _residuals(d: Drawing, hx: dict, hy: dict) -> dict:
         "station_shift_max": round(max(shift), 2) if shift else 0.0,
         "station_shift_p95": round(float(np.percentile(shift, 95)), 2) if shift else 0.0,
     }
+
+
+def _finish(d: Drawing, target: float) -> None:
+    _scale_drawing(d, 1.0 / target)
+    for dim in d.linear_dims:
+        dim.measured = dist(dim.p1, dim.p2)
+    for dim in d.radial_dims:
+        dim.radius = dist(dim.center, dim.point) if dim.point else dim.radius
+
+
+def _empty_residuals() -> dict:
+    return {
+        "dims_checked": 0, "dims_exact": 0, "dim_max": 0.0, "compromise": [],
+        "station_shift_max": 0.0, "station_shift_p95": 0.0,
+        "walls": {"pairs": 0, "snapped": 0},
+    }
+
+
+def _rectify_uniform(d: Drawing, fit_scale: float, target_scale: float) -> dict:
+    """Notes and schedules: put the sheet on its scale and do not redraw geometry."""
+    _scale_drawing(d, fit_scale / target_scale)
+    for dim in d.linear_dims:
+        dim.measured = dist(dim.p1, dim.p2)
+    for dim in d.radial_dims:
+        dim.radius = dist(dim.center, dim.point) if dim.point else dim.radius
+    return {
+        "horiz": 0, "vert": 0, "stations_x": 0, "stations_y": 0,
+        "conflicts": [], "residuals": _empty_residuals(),
+    }
+
+
+def _which(p, regions: list[tuple]) -> int | None:
+    hits = [i for i, b in enumerate(regions) if _inside(p, b)]
+    if not hits:
+        return None
+    if len(hits) == 1:
+        return hits[0]
+    return min(hits, key=lambda i: (regions[i][2] - regions[i][0]) * (regions[i][3] - regions[i][1]))
+
+
+def _rectify_axes(d: Drawing, fit_scale: float, target_scale: float) -> dict:
+    """MEP: solve the axis grid and the dimensions; leave pipes, ducts and symbols."""
+    _scale_drawing(d, fit_scale)
+    hx = _solve_axis(d, 0, target_scale)
+    hy = _solve_axis(d, 1, target_scale)
+    for info in (hx, hy):
+        for c in info["flagged"]:
+            d.linear_dims[c.dim].review = True
+    _map_axes_and_dims(d, hx, hy)
+    _place_dims(d, hx, 0)
+    _place_dims(d, hy, 1)
+    conflicts = _describe_conflicts(d, hx, 0) + _describe_conflicts(d, hy, 1)
+    residuals = _residuals(d, hx, hy)
+    residuals["walls"] = {"pairs": 0, "snapped": 0}
+    _finish(d, target_scale)
+    return {
+        "horiz": hx["constraints"], "vert": hy["constraints"],
+        "stations_x": hx["stations"], "stations_y": hy["stations"],
+        "conflicts": conflicts, "residuals": residuals,
+    }
+
+
+def _map_axes_and_dims(d: Drawing, hx: dict, hy: dict) -> None:
+    mx = hx.get("map") or (lambda x: x)
+    my = hy.get("map") or (lambda y: y)
+
+    def f(p):
+        return (mx(p[0]), my(p[1]))
+
+    def local_k(p) -> float:
+        dx = abs(mx(p[0] + 1.0) - mx(p[0] - 1.0)) / 2.0
+        dy = abs(my(p[1] + 1.0) - my(p[1] - 1.0)) / 2.0
+        return math.sqrt(max(dx, 1e-9) * max(dy, 1e-9))
+
+    for s in d.shapes:
+        if s.style.layer != AXIS_LAYER:
+            continue
+        s.segs = [_map_seg(g, f, local_k) for g in s.segs]
+    d.linear_dims = [_map_linear(dim, f) for dim in d.linear_dims]
+    d.axis_bubbles = [_map_bubble(b, f, local_k) for b in d.axis_bubbles]
+
+
+def _rectify_regions(
+    d: Drawing,
+    fit_scale: float,
+    target_scale: float,
+    regions: list[tuple[float, float, float, float]],
+    *,
+    wall_snap: bool | None,
+    snap_mode: str,
+    door_logic: bool,
+) -> dict:
+    """One station solve per view. `regions` are paper millimetres before scaling."""
+    owners: dict[int, int] = {}
+    for n, dim in enumerate(d.linear_dims):
+        mid = ((dim.p1[0] + dim.p2[0]) / 2, (dim.p1[1] + dim.p2[1]) / 2)
+        own = _which(mid, regions)
+        if own is not None:
+            owners[n] = own
+    _scale_drawing(d, fit_scale)
+    real = [tuple(c * fit_scale for c in box) for box in regions]
+    sols = []
+    for i in range(len(regions)):
+        only = {n for n, own in owners.items() if own == i}
+        hx = _solve_axis(d, 0, target_scale, only)
+        hy = _solve_axis(d, 1, target_scale, only)
+        for info in (hx, hy):
+            for c in info["flagged"]:
+                d.linear_dims[c.dim].review = True
+        sols.append((hx, hy))
+    _map_by_region(d, real, sols, snap_mode)
+    for hx, hy in sols:
+        _place_dims(d, hx, 0)
+        _place_dims(d, hy, 1)
+    # A little wider than the single-sheet snap: each view's stations sit on
+    # their own grid, and a vertex can be a few millimetres off that grid.
+    snap = 0.04 * target_scale
+    walls = {"pairs": 0, "snapped": 0}
+    do_walls = (target_scale >= _WALL_MIN_SCALE) if wall_snap is None else wall_snap
+    if snap_mode == "all":
+        for i, (hx, hy) in enumerate(sols):
+            _transform_points(
+                d, _snapper(hx["targets"], snap), _snapper(hy["targets"], snap), real[i],
+            )
+        if do_walls:
+            for i, (hx, hy) in enumerate(sols):
+                for axis, info in ((0, hx), (1, hy)):
+                    w = _snap_walls(
+                        d, axis, info["targets"], region=real[i], door_logic=door_logic,
+                    )
+                    walls["pairs"] += w["pairs"]
+                    walls["snapped"] += w["snapped"]
+    elif snap_mode == "axes":
+        for i, (hx, hy) in enumerate(sols):
+            _snap_axis_layer(d, hx, hy, snap, real[i])
+    conflicts = []
+    kept_x: list = []
+    kept_y: list = []
+    shift_x: list = []
+    shift_y: list = []
+    for hx, hy in sols:
+        conflicts += _describe_conflicts(d, hx, 0) + _describe_conflicts(d, hy, 1)
+        kept_x += hx["kept"]
+        kept_y += hy["kept"]
+        shift_x += hx["shift"]
+        shift_y += hy["shift"]
+    residuals = _residuals(d, {"kept": kept_x, "shift": shift_x}, {"kept": kept_y, "shift": shift_y})
+    residuals["walls"] = walls
+    _finish(d, target_scale)
+    return {
+        "horiz": sum(hx["constraints"] for hx, _ in sols),
+        "vert": sum(hy["constraints"] for _, hy in sols),
+        "stations_x": sum(hx["stations"] for hx, _ in sols),
+        "stations_y": sum(hy["stations"] for _, hy in sols),
+        "conflicts": conflicts,
+        "residuals": residuals,
+    }
+
+
+def _shape_view(s, regions) -> int | None:
+    """View that owns a shape: any endpoint inside a view counts, centre breaks ties."""
+    votes: list[int] = []
+    b = s.bbox()
+    samples = [((b[0] + b[2]) / 2, (b[1] + b[3]) / 2)]
+    for g in s.segs[:6]:
+        samples.append(g.start())
+        samples.append(g.end())
+    for p in samples:
+        v = _which(p, regions)
+        if v is not None:
+            votes.append(v)
+    if not votes:
+        return None
+    return max(set(votes), key=votes.count)
+
+
+def _map_by_region(d: Drawing, regions, sols, snap_mode: str) -> None:
+    maps = []
+    for hx, hy in sols:
+        maps.append((hx.get("map") or (lambda x: x), hy.get("map") or (lambda y: y)))
+
+    def f_of(view: int):
+        mx, my = maps[view]
+
+        def f(p):
+            return (mx(p[0]), my(p[1]))
+
+        def local_k(p) -> float:
+            dx = abs(mx(p[0] + 1.0) - mx(p[0] - 1.0)) / 2.0
+            dy = abs(my(p[1] + 1.0) - my(p[1] - 1.0)) / 2.0
+            return math.sqrt(max(dx, 1e-9) * max(dy, 1e-9))
+
+        return f, local_k
+
+    def rep_view(p):
+        return _which(p, regions)
+
+    new_shapes = []
+    for s in d.shapes:
+        if snap_mode == "axes" and s.style.layer != AXIS_LAYER:
+            new_shapes.append(s)
+            continue
+        if not s.segs:
+            new_shapes.append(s)
+            continue
+        view = _shape_view(s, regions)
+        if view is None:
+            new_shapes.append(s)
+            continue
+        f, local_k = f_of(view)
+        new_shapes.append(_map_shape(s, f, local_k))
+    d.shapes = new_shapes
+
+    dims = []
+    for dim in d.linear_dims:
+        mid = ((dim.p1[0] + dim.p2[0]) / 2, (dim.p1[1] + dim.p2[1]) / 2)
+        view = rep_view(mid)
+        if view is None:
+            dims.append(dim)
+            continue
+        f, _lk = f_of(view)
+        dims.append(_map_linear(dim, f))
+    d.linear_dims = dims
+
+    if snap_mode != "axes":
+        texts = []
+        for t in d.texts:
+            view = rep_view(t.insert)
+            if view is None:
+                texts.append(t)
+                continue
+            f, local_k = f_of(view)
+            texts.append(_map_text(t, f, local_k))
+        d.texts = texts
+        hatches = []
+        for h in d.hatches:
+            anchor = h.loops[0][0].start() if h.loops and h.loops[0] else (0.0, 0.0)
+            view = rep_view(anchor)
+            if view is None:
+                hatches.append(h)
+                continue
+            f, local_k = f_of(view)
+            hatches.append(_map_hatch(h, f, local_k))
+        d.hatches = hatches
+        inserts = []
+        for ins in d.inserts:
+            view = rep_view(ins.insert)
+            if view is None:
+                inserts.append(ins)
+                continue
+            f, _lk = f_of(view)
+            inserts.append(replace(ins, insert=f(ins.insert)))
+        d.inserts = inserts
+        leaders = []
+        for ld in d.leaders:
+            view = rep_view(ld.vertices[0] if ld.vertices else (0, 0))
+            if view is None:
+                leaders.append(ld)
+                continue
+            f, _lk = f_of(view)
+            leaders.append(_map_leader(ld, f))
+        d.leaders = leaders
+
+    bubbles = []
+    for b in d.axis_bubbles:
+        view = rep_view(b.center)
+        if view is None:
+            bubbles.append(b)
+            continue
+        f, local_k = f_of(view)
+        bubbles.append(_map_bubble(b, f, local_k))
+    d.axis_bubbles = bubbles
+
+
+def _snap_axis_layer(d: Drawing, hx: dict, hy: dict, snap: float, region) -> None:
+    """Put axis-line vertices and bubble centres on the solved stations, inside one view."""
+    fx = _snapper(hx["targets"], snap) or (lambda v: v)
+    fy = _snapper(hy["targets"], snap) or (lambda v: v)
+
+    def p(q):
+        if not _inside(q, region, 0.8):
+            return q
+        return (fx(q[0]), fy(q[1]))
+
+    for s in d.shapes:
+        if s.style.layer != AXIS_LAYER:
+            continue
+        s.segs = [
+            Line(p(g.a), p(g.b)) if isinstance(g, Line) else g
+            for g in s.segs
+        ]
+    for b in d.axis_bubbles:
+        if _inside(b.center, region, 0.8):
+            b.center = p(b.center)
+

@@ -304,6 +304,12 @@ class Drawing:
     inserts: list[Insert] = field(default_factory=list)
     axis_bubbles: list[AxisBubble] = field(default_factory=list)
     has_pdf_layers: bool = False
+    # v1.5: filled in by the converter for the writer and the report.
+    provenance: str = ""
+    conversion_loss: list[str] = field(default_factory=list)
+    page_meta: dict = field(default_factory=dict)
+    sheet_meta: dict = field(default_factory=dict)
+    view_meta: list[dict] = field(default_factory=list)
 
 
 def translate_rotate(offset: Vec, deg: float) -> Transform:
