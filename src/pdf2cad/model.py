@@ -240,6 +240,8 @@ class Leader:
     arrow_size: float
     layer: str | None
     color: Color | None
+    # Kept as a field so scale/map replace() preserves the annotation TEXT.
+    text_item: TextItem | None = None
 
 
 @dataclass

@@ -218,9 +218,10 @@ def _scale_radial(dim: RadialDim, f, k: float) -> RadialDim:
 
 
 def _scale_leader(ld: Leader, f, k: float) -> Leader:
+    ti = _scale_text(ld.text_item, f, k) if ld.text_item is not None else None
     return replace(
         ld, vertices=[f(v) for v in ld.vertices], text_pos=f(ld.text_pos),
-        text_height=ld.text_height * k, arrow_size=ld.arrow_size * k,
+        text_height=ld.text_height * k, arrow_size=ld.arrow_size * k, text_item=ti,
     )
 
 
@@ -438,7 +439,7 @@ def _map_drawing(d: Drawing, hx: dict, hy: dict) -> None:
     d.texts = [_map_text(t, f, local_k) for t in d.texts]
     d.linear_dims = [_map_linear(dim, f) for dim in d.linear_dims]
     d.radial_dims = [_map_radial(dim, f, local_k) for dim in d.radial_dims]
-    d.leaders = [_map_leader(ld, f) for ld in d.leaders]
+    d.leaders = [_map_leader(ld, f, local_k) for ld in d.leaders]
     d.hatches = [_map_hatch(h, f, local_k) for h in d.hatches]
     # Block definitions are in local coordinates — only the INSERT points move with the grid.
     d.inserts = [replace(ins, insert=f(ins.insert)) for ins in d.inserts]
@@ -487,8 +488,14 @@ def _map_radial(dim: RadialDim, f, local_k) -> RadialDim:
     return replace(dim, center=c, point=p, text_pos=f(dim.text_pos), radius=dist(c, p))
 
 
-def _map_leader(ld: Leader, f) -> Leader:
-    return replace(ld, vertices=[f(v) for v in ld.vertices], text_pos=f(ld.text_pos))
+def _map_leader(ld: Leader, f, local_k=None) -> Leader:
+    ti = None
+    if ld.text_item is not None:
+        lk = local_k or (lambda _p: 1.0)
+        ti = _map_text(ld.text_item, f, lk)
+    return replace(
+        ld, vertices=[f(v) for v in ld.vertices], text_pos=f(ld.text_pos), text_item=ti,
+    )
 
 
 def _map_hatch(h: Hatch, f, local_k) -> Hatch:
@@ -1019,8 +1026,8 @@ def _map_by_region(d: Drawing, regions, sols, snap_mode: str) -> None:
             if view is None:
                 leaders.append(ld)
                 continue
-            f, _lk = f_of(view)
-            leaders.append(_map_leader(ld, f))
+            f, lk = f_of(view)
+            leaders.append(_map_leader(ld, f, lk))
         d.leaders = leaders
 
     bubbles = []

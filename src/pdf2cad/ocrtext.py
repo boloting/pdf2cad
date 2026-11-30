@@ -27,13 +27,10 @@ MAX_GLYPH = 12.0
 MIN_GLYPH = 0.3
 MIN_SCORE = 0.6
 REVIEW_SCORE = 0.85
-# Whole-page raster OCR: callouts like "3X40扁铁铁箍" read cleanly on a pixmap, but
-# poorly when only tiny stroke-glyph pieces are fed to the engine.
-RASTER_ZOOM = 3.0
-RASTER_TILE_PX = 2000
-RASTER_OVERLAP_PX = 200
 CJK = re.compile(r"[\u3400-\u9fff]")
 MEANINGFUL = re.compile(r"[0-9A-Za-z\u3400-\u9fff]")
+# Material / spacing notes: keep these on the callout path, not as dimension digits.
+CALLOUT_MARK = re.compile(r"[@＠ØΦφ⌀]|[×xX*]")
 SYMBOLS = set("十一二丨|+-—_=口〇○()[]{}<>/\\.·、，,:：;；'\"`~^*#×xX冏囧。．")
 EDGE_JUNK = "[]|丨+十。．冏囧"
 # Misreadings that recur with CAD lettering, and the reading meant in a building drawing.
@@ -578,118 +575,128 @@ def _vote(found: list[Found]) -> None:
                 f.score = max(f.score, min(1.0, share + 0.1 * (len(fs) - 1)))
 
 
-def _raster_pass(page, d: Drawing, cands: list[Shape], claimed: set[int], eng,
-                 progress: Callable[[float], None] | None, p0: float, p1: float) -> list[Found]:
-    """OCR high-DPI page tiles, then bind each hit to stroke glyphs in paper mm.
+def _is_callout(text: str) -> bool:
+    """True for material notes / leaders; false for bare dimension digits and axis tags."""
+    if CJK.search(text):
+        return True
+    if CALLOUT_MARK.search(text) and MEANINGFUL.search(text):
+        return True
+    return False
 
-    Material callouts survive here as whole lines; the glyph-only path often kept
-    just the leading digits ("3X40") and left the Chinese as unreclaimed strokes.
+
+def _view_boxes(d: Drawing) -> list[tuple[float, float, float, float]]:
+    """Crop OCR to drawing views so a callout line is not split across the sheet."""
+    try:
+        from .views import segment
+        views = segment(d).views
+        if views:
+            return [v.bbox for v in views]
+    except Exception:
+        pass
+    return []
+
+
+def _callout_pass(d: Drawing, cands: list[Shape], eng,
+                  progress: Callable[[float], None] | None, p0: float, p1: float) -> list[Found]:
+    """Read Chinese / symbol callouts from glyph-only tiles cropped to each view.
+
+    Renders only stroke-glyph candidates (no walls or hatch), so the detector sees
+    lettering. Pure digit labels are ignored here and left to the glyph digit path.
     """
-    import numpy as np
-    import pymupdf
-
-    from .extract import PT
-
     frame = _Frame(cands, False, d.shapes, eng)
-    zoom = RASTER_ZOOM
-    mat = pymupdf.Matrix(zoom, zoom)
-    pw, ph = float(page.rect.width), float(page.rect.height)
-    W, H = max(1, int(pw * zoom)), max(1, int(ph * zoom))
-    step = max(1, RASTER_TILE_PX - RASTER_OVERLAP_PX)
-    tiles = []
-    for y0 in range(0, H, step):
-        for x0 in range(0, W, step):
-            x1, y1 = min(W, x0 + RASTER_TILE_PX), min(H, y0 + RASTER_TILE_PX)
-            clip = pymupdf.Rect(x0 / zoom, y0 / zoom, x1 / zoom, y1 / zoom) & page.rect
-            if clip.width >= 2 and clip.height >= 2:
-                tiles.append(clip)
+    boxes = _view_boxes(d)
+    if not boxes:
+        bs = frame.boxes.values()
+        if not bs:
+            return []
+        boxes = [(min(b[0] for b in bs), min(b[1] for b in bs),
+                  max(b[2] for b in bs), max(b[3] for b in bs))]
+    claimed: set[int] = set()
     found: list[Found] = []
-    margin = 8.0  # px; drop lines cut by a tile edge (overlap recovers them)
-
-    def paper_box(clip, quad) -> tuple[float, float, float, float]:
-        xs = [p[0] for p in quad]
-        ys = [p[1] for p in quad]
-        # RapidOCR quads are pixmap-local; pixmap origin is the clip's top-left.
-        ax0 = clip.x0 * zoom + min(xs)
-        ax1 = clip.x0 * zoom + max(xs)
-        ay0 = clip.y0 * zoom + min(ys)
-        ay1 = clip.y0 * zoom + max(ys)
-        page_x0, page_x1 = ax0 / zoom, ax1 / zoom
-        page_y0, page_y1 = ay0 / zoom, ay1 / zoom
-        return (
-            page_x0 * PT,
-            (ph - page_y1) * PT,
-            page_x1 * PT,
-            (ph - page_y0) * PT,
-        )
-
-    for ti, clip in enumerate(tiles):
+    span = TILE / PX
+    step = span - OVERLAP
+    # (tile, view_extent) so edge-cut checks know the view bounds.
+    tiles: list[tuple[tuple[float, float, float, float], tuple[float, float, float, float]]] = []
+    for vx0, vy0, vx1, vy1 in boxes:
+        pad = 4.0
+        extent = (vx0 - pad, vy0 - pad, vx1 + pad, vy1 + pad)
+        x0, y0, x1, y1 = extent
+        for y in _frange(y0, y1, step):
+            for x in _frange(x0, x1, step):
+                tiles.append(((x, y, min(x + span, x1), min(y + span, y1)), extent))
+    cut: list[tuple] = []
+    for ti, ((tx0, ty0, tx1, ty1), (X0, Y0, X1, Y1)) in enumerate(tiles):
         if progress:
             progress(p0 + (p1 - p0) * ti / max(1, len(tiles)))
-        try:
-            pix = page.get_pixmap(matrix=mat, clip=clip, alpha=False)
-        except Exception:
-            continue
-        if pix.width < 8 or pix.height < 8:
-            continue
-        arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
-        if arr.shape[2] == 4:
-            arr = arr[:, :, :3]
-        elif arr.shape[2] == 1:
-            arr = np.repeat(arr, 3, axis=2)
-        try:
-            res, _ = eng(arr)
-        except Exception:
-            continue
-        for item in res or []:
-            if len(item) < 3:
+        # Own claimed only: digit-path claims must not hide glyphs inside a callout line.
+        for text, score, (bx0, by0, bx1, by1) in _read(eng, frame, (tx0, ty0, tx1, ty1), claimed):
+            text = clean(text)
+            if not _is_callout(text) or not _plausible(text, score):
                 continue
-            quad, raw, score = item[0], str(item[1]).strip(), float(item[2])
-            text = clean(raw)
-            if not _plausible(text, score):
+            m = 1.0
+            if ((bx0 < tx0 + m and tx0 > X0) or (by0 < ty0 + m and ty0 > Y0)
+                    or (bx1 > tx1 - m and tx1 < X1) or (by1 > ty1 - m and ty1 < Y1)):
+                cut.append((bx0, by0, bx1, by1))
                 continue
-            xs = [p[0] for p in quad]
-            ys = [p[1] for p in quad]
-            if ((min(xs) < margin and clip.x0 > page.rect.x0 + 0.5)
-                    or (min(ys) < margin and clip.y0 > page.rect.y0 + 0.5)
-                    or (max(xs) > pix.width - margin and clip.x1 < page.rect.x1 - 0.5)
-                    or (max(ys) > pix.height - margin and clip.y1 < page.rect.y1 - 0.5)):
+            if (by1 - by0) > 1.5 * (bx1 - bx0) and len(text) > 1:
+                continue  # vertical column; glyph sideways/vertical pass handles it
+            _accept(found, frame, text, score, (bx0, by0, bx1, by1), claimed, split=True)
+    for bx0, by0, bx1, by1 in _merge_boxes(cut):
+        region = (bx0 - 3, by0 - 1.5, bx1 + 3, by1 + 1.5)
+        for text, score, box in _read(eng, frame, region, claimed):
+            text = clean(text)
+            if not _is_callout(text) or not _plausible(text, score):
                 continue
-            # Tall thin boxes are vertical lettering; the sideways glyph pass handles those.
-            if (max(ys) - min(ys)) > 1.6 * (max(xs) - min(xs)) and len(text) > 1:
+            if (box[3] - box[1]) > 1.5 * (box[2] - box[0]) and len(text) > 1:
                 continue
-            box = paper_box(clip, quad)
-            if box[2] - box[0] < 0.4 or box[3] - box[1] < 0.6:
-                continue
-            # Keep table-border splitting so "0" | "-70" stay separate cells.
             _accept(found, frame, text, score, box, claimed, split=True)
     return found
+
+
+def _merge_callouts(glyph: list[Found], callouts: list[Found]) -> list[Found]:
+    """Keep complete callout lines; drop glyph fragments that read the same strokes."""
+    out: list[Found] = []
+    covered: set[int] = set()
+
+    def rank(f: Found):
+        return (len(CJK.findall(f.text)), len(f.text), f.score)
+
+    for f in sorted(callouts, key=rank, reverse=True):
+        ids = {s.id for s in f.shapes}
+        if not ids or ids & covered:
+            continue
+        out.append(f)
+        covered |= ids
+    for f in glyph:
+        ids = {s.id for s in f.shapes}
+        if not ids:
+            continue
+        if len(ids & covered) / len(ids) >= 0.4:
+            continue
+        out.append(f)
+        covered |= ids
+    return out
 
 
 def recognize(d: Drawing, consumed: set[int], progress: Callable[[float], None] | None = None,
               page=None) -> dict:
     """Replace outlined/stroked lettering with TEXT items. Returns counts for the report.
 
-    When `page` is set, a high-DPI raster pass runs first so long Chinese callouts
-    stay intact; leftover digits are still filled in by the stroke-glyph passes.
+    Digit / axis labels stay on the stroke-glyph path. Chinese and symbol callouts
+    are read again from glyph-only view crops and win when they cover the same strokes
+    more completely. `page` is kept for call compatibility; view crops replaced it.
     """
+    _ = page
     cands = _candidates(d, consumed)
     if not cands:
         return {"text": 0, "review": 0}
     eng = _get_engine()
     claimed: set[int] = set()
-    found: list[Found] = []
-    g0, g1 = 0.0, 1.0
-    if page is not None:
-        found = _raster_pass(page, d, cands, claimed, eng, progress, 0.0, 0.55)
-        g0, g1 = 0.55, 1.0
     hframe = _Frame(cands, False, d.shapes, eng)
-    more, upright = _horizontal_pass(eng, hframe, claimed, progress, g0, g0 + 0.7 * (g1 - g0))
-    found.extend(more)
+    found, upright = _horizontal_pass(eng, hframe, claimed, progress, 0.0, 0.55)
     found = _sideways_pieces(hframe, found, upright, claimed)
     found += _vertical_pass(
-        eng, _Frame(cands, True, d.shapes, eng), upright, claimed, progress,
-        g0 + 0.7 * (g1 - g0), g1,
+        eng, _Frame(cands, True, d.shapes, eng), upright, claimed, progress, 0.55, 0.75,
     )
     if found:
         # Door swings and similar loops read as "0"/"O" stand out by their size.
@@ -703,6 +710,8 @@ def recognize(d: Drawing, consumed: set[int], progress: Callable[[float], None] 
         found = keep
     sideways = {s.id for f in found if f.vertical for s in f.shapes}
     found += _leftover_pass(eng, hframe, found, claimed, sideways)
+    callouts = _callout_pass(d, cands, eng, progress, 0.75, 1.0)
+    found = _merge_callouts(found, callouts)
     _vote(found)
     next_id = max((t.id for t in d.texts), default=-1) + 1
     review = 0

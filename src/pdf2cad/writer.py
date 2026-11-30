@@ -466,12 +466,11 @@ class Writer:
                 ov["dimasz"] = asz
             self.msp.add_leader([self.X(v) for v in ld.vertices], dimstyle=style, override=ov, dxfattribs=a)
             self.counts["LEADER"] += 1
-            t = getattr(ld, "text_item", None)
+            t = ld.text_item
             if t is not None:
                 self.text(self.msp, t, layer_kind="dim").dxf.layer = a["layer"]
             elif ld.text and ld.text.strip():
-                # text_item is a dynamic attr and is dropped by dataclasses.replace during
-                # rectify/scale; still emit the callout from the leader's own fields.
+                # Fallback when an older path left text without a TextItem.
                 a2 = dict(a)
                 a2.update(style=TEXT_STYLE, insert=self.X(ld.text_pos), rotation=ld.text_rotation)
                 self.msp.add_text(

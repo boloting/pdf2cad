@@ -844,9 +844,8 @@ def _radial_and_leaders(d, arrows, used_arrows, consumed, used_texts, by_id, tex
             d.leaders.append(Leader(
                 vertices=verts, text=t.text, text_pos=t.insert, text_height=t.height,
                 text_rotation=t.rotation, arrow_size=arr.size, layer=chain[0][0].style.layer,
-                color=chain[0][0].style.color,
+                color=chain[0][0].style.color, text_item=t,
             ))
-            d.leaders[-1].text_item = t  # type: ignore[attr-defined]
         used_arrows.add(i)
         consumed.update(consumed_now)
         used_texts.add(t.id)
