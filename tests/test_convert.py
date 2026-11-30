@@ -238,6 +238,7 @@ def test_ocr_cleanup_rules():
     assert clean("050X3不锈钢管") == "Φ50X3不锈钢管"
     assert clean("020不锈钢管@750") == "Φ20不锈钢管@750"
     assert clean("075不锈钢扶手") == "Φ75不锈钢扶手"
+    assert clean("06铁脚180长") == "Φ6铁脚180长"
     assert clean("水泥钉＠300") == "水泥钉@300"
     assert clean("见留图尺寸") == "见图尺寸"
     assert clean("见留洞图尺寸") == "见图尺寸"

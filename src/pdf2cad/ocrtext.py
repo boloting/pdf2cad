@@ -27,6 +27,11 @@ MAX_GLYPH = 12.0
 MIN_GLYPH = 0.3
 MIN_SCORE = 0.6
 REVIEW_SCORE = 0.85
+# Whole-page raster OCR: callouts like "3X40扁铁铁箍" read cleanly on a pixmap, but
+# poorly when only tiny stroke-glyph pieces are fed to the engine.
+RASTER_ZOOM = 3.0
+RASTER_TILE_PX = 2000
+RASTER_OVERLAP_PX = 200
 CJK = re.compile(r"[\u3400-\u9fff]")
 MEANINGFUL = re.compile(r"[0-9A-Za-z\u3400-\u9fff]")
 SYMBOLS = set("十一二丨|+-—_=口〇○()[]{}<>/\\.·、，,:：;；'\"`~^*#×xX冏囧。．")
@@ -44,10 +49,10 @@ CORRECTIONS = [
     (re.compile(r"(?<=[\u4e00-\u9fff])问"), "间"),
     # Spacing mark and diameter: OCR often swaps these for lookalikes.
     (re.compile(r"[＠©Ⓡ®]"), "@"),
-    # Φ/Ø drawn as a stroked circle is read as a leading "0": 08钢筋, 050X3钢管, 020不锈钢管@750.
+    # Φ/Ø drawn as a stroked circle is read as a leading "0": 08钢筋, 050X3钢管, 06铁脚180长.
     (re.compile(
         r"(?<![0-9A-Za-z.ØΦφ⌀])0(\d{1,3})"
-        r"(?=(?:[Xx×*]\d)|钢筋|不锈钢|钢管|圆钢|螺纹|箍筋|盘圆)"
+        r"(?=(?:[Xx×*]\d)|钢筋|不锈钢|钢管|圆钢|螺纹|箍筋|盘圆|铁脚|扁铁|镀锌|钢板|套管)"
     ), r"Φ\1"),
     (re.compile(r"(?<=[\d.])[OoQ]+(?=[^A-Za-z]|[Mm](?![a-z])|$)"), lambda m: "0" * len(m.group(0))),
     (re.compile(r"^[Il|](?=CH=)"), ""),
@@ -573,17 +578,119 @@ def _vote(found: list[Found]) -> None:
                 f.score = max(f.score, min(1.0, share + 0.1 * (len(fs) - 1)))
 
 
-def recognize(d: Drawing, consumed: set[int], progress: Callable[[float], None] | None = None) -> dict:
-    """Replace outlined/stroked lettering with TEXT items. Returns counts for the report."""
+def _raster_pass(page, d: Drawing, cands: list[Shape], claimed: set[int], eng,
+                 progress: Callable[[float], None] | None, p0: float, p1: float) -> list[Found]:
+    """OCR high-DPI page tiles, then bind each hit to stroke glyphs in paper mm.
+
+    Material callouts survive here as whole lines; the glyph-only path often kept
+    just the leading digits ("3X40") and left the Chinese as unreclaimed strokes.
+    """
+    import numpy as np
+    import pymupdf
+
+    from .extract import PT
+
+    frame = _Frame(cands, False, d.shapes, eng)
+    zoom = RASTER_ZOOM
+    mat = pymupdf.Matrix(zoom, zoom)
+    pw, ph = float(page.rect.width), float(page.rect.height)
+    W, H = max(1, int(pw * zoom)), max(1, int(ph * zoom))
+    step = max(1, RASTER_TILE_PX - RASTER_OVERLAP_PX)
+    tiles = []
+    for y0 in range(0, H, step):
+        for x0 in range(0, W, step):
+            x1, y1 = min(W, x0 + RASTER_TILE_PX), min(H, y0 + RASTER_TILE_PX)
+            clip = pymupdf.Rect(x0 / zoom, y0 / zoom, x1 / zoom, y1 / zoom) & page.rect
+            if clip.width >= 2 and clip.height >= 2:
+                tiles.append(clip)
+    found: list[Found] = []
+    margin = 8.0  # px; drop lines cut by a tile edge (overlap recovers them)
+
+    def paper_box(clip, quad) -> tuple[float, float, float, float]:
+        xs = [p[0] for p in quad]
+        ys = [p[1] for p in quad]
+        # RapidOCR quads are pixmap-local; pixmap origin is the clip's top-left.
+        ax0 = clip.x0 * zoom + min(xs)
+        ax1 = clip.x0 * zoom + max(xs)
+        ay0 = clip.y0 * zoom + min(ys)
+        ay1 = clip.y0 * zoom + max(ys)
+        page_x0, page_x1 = ax0 / zoom, ax1 / zoom
+        page_y0, page_y1 = ay0 / zoom, ay1 / zoom
+        return (
+            page_x0 * PT,
+            (ph - page_y1) * PT,
+            page_x1 * PT,
+            (ph - page_y0) * PT,
+        )
+
+    for ti, clip in enumerate(tiles):
+        if progress:
+            progress(p0 + (p1 - p0) * ti / max(1, len(tiles)))
+        try:
+            pix = page.get_pixmap(matrix=mat, clip=clip, alpha=False)
+        except Exception:
+            continue
+        if pix.width < 8 or pix.height < 8:
+            continue
+        arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+        if arr.shape[2] == 4:
+            arr = arr[:, :, :3]
+        elif arr.shape[2] == 1:
+            arr = np.repeat(arr, 3, axis=2)
+        try:
+            res, _ = eng(arr)
+        except Exception:
+            continue
+        for item in res or []:
+            if len(item) < 3:
+                continue
+            quad, raw, score = item[0], str(item[1]).strip(), float(item[2])
+            text = clean(raw)
+            if not _plausible(text, score):
+                continue
+            xs = [p[0] for p in quad]
+            ys = [p[1] for p in quad]
+            if ((min(xs) < margin and clip.x0 > page.rect.x0 + 0.5)
+                    or (min(ys) < margin and clip.y0 > page.rect.y0 + 0.5)
+                    or (max(xs) > pix.width - margin and clip.x1 < page.rect.x1 - 0.5)
+                    or (max(ys) > pix.height - margin and clip.y1 < page.rect.y1 - 0.5)):
+                continue
+            # Tall thin boxes are vertical lettering; the sideways glyph pass handles those.
+            if (max(ys) - min(ys)) > 1.6 * (max(xs) - min(xs)) and len(text) > 1:
+                continue
+            box = paper_box(clip, quad)
+            if box[2] - box[0] < 0.4 or box[3] - box[1] < 0.6:
+                continue
+            # Keep table-border splitting so "0" | "-70" stay separate cells.
+            _accept(found, frame, text, score, box, claimed, split=True)
+    return found
+
+
+def recognize(d: Drawing, consumed: set[int], progress: Callable[[float], None] | None = None,
+              page=None) -> dict:
+    """Replace outlined/stroked lettering with TEXT items. Returns counts for the report.
+
+    When `page` is set, a high-DPI raster pass runs first so long Chinese callouts
+    stay intact; leftover digits are still filled in by the stroke-glyph passes.
+    """
     cands = _candidates(d, consumed)
     if not cands:
         return {"text": 0, "review": 0}
     eng = _get_engine()
     claimed: set[int] = set()
+    found: list[Found] = []
+    g0, g1 = 0.0, 1.0
+    if page is not None:
+        found = _raster_pass(page, d, cands, claimed, eng, progress, 0.0, 0.55)
+        g0, g1 = 0.55, 1.0
     hframe = _Frame(cands, False, d.shapes, eng)
-    found, upright = _horizontal_pass(eng, hframe, claimed, progress, 0.0, 0.85)
+    more, upright = _horizontal_pass(eng, hframe, claimed, progress, g0, g0 + 0.7 * (g1 - g0))
+    found.extend(more)
     found = _sideways_pieces(hframe, found, upright, claimed)
-    found += _vertical_pass(eng, _Frame(cands, True, d.shapes, eng), upright, claimed, progress, 0.85, 1.0)
+    found += _vertical_pass(
+        eng, _Frame(cands, True, d.shapes, eng), upright, claimed, progress,
+        g0 + 0.7 * (g1 - g0), g1,
+    )
     if found:
         # Door swings and similar loops read as "0"/"O" stand out by their size.
         mh = median(f.y1 - f.y0 for f in found)
