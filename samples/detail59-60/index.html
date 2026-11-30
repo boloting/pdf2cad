@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>建筑详图 DXF 下载</title>
+  <style>
+    :root {
+      --ink: #1a1a1a;
+      --muted: #5c5c5c;
+      --line: #d8d8d8;
+      --bg: #f7f5f1;
+      --card: #fff;
+      --accent: #0b5fff;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+      color: var(--ink);
+      background:
+        radial-gradient(1200px 600px at 10% -10%, #e8efe8 0%, transparent 55%),
+        radial-gradient(900px 500px at 100% 0%, #e7ebf5 0%, transparent 50%),
+        var(--bg);
+      min-height: 100vh;
+      padding: 48px 20px 72px;
+    }
+    main { max-width: 880px; margin: 0 auto; }
+    h1 { font-size: 1.75rem; font-weight: 650; margin: 0 0 8px; letter-spacing: 0.02em; }
+    p.lead { color: var(--muted); margin: 0 0 28px; line-height: 1.55; }
+    .sheet {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 20px;
+      margin-bottom: 18px;
+    }
+    .sheet h2 { font-size: 1.1rem; margin: 0 0 12px; }
+    .sheet img {
+      display: block;
+      width: 100%;
+      height: auto;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: #fff;
+      margin-bottom: 14px;
+    }
+    .actions { display: flex; flex-wrap: wrap; gap: 10px; }
+    a.btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 10px 14px;
+      border-radius: 8px;
+      text-decoration: none;
+      font-size: 0.95rem;
+      border: 1px solid var(--line);
+      color: var(--ink);
+      background: #fafafa;
+    }
+    a.btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    a.btn:hover { filter: brightness(0.97); }
+    .pack {
+      margin-top: 8px;
+      padding: 16px 20px;
+      border: 1px dashed #9aa7c2;
+      border-radius: 12px;
+      background: rgba(255,255,255,0.7);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .note { font-size: 0.85rem; color: var(--muted); margin-top: 22px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>建筑详图转换结果</h1>
+    <p class="lead">pdf2cad v1.5.1 试跑输出。点链接即可下载 DXF；也可先看预览图。</p>
+
+    <div class="pack">
+      <div>
+        <strong>两张打包</strong>
+        <div style="color:var(--muted);font-size:0.9rem;margin-top:4px">detail59-60-dxf.zip · 约 2 MB</div>
+      </div>
+      <a class="btn primary" href="./detail59-60-dxf.zip" download>下载 ZIP</a>
+    </div>
+
+    <div class="sheet" style="margin-top:18px">
+      <h2>建筑_部分59.dxf</h2>
+      <img src="./建筑_部分59.dxf_preview.png" alt="建筑_部分59 DXF 预览" />
+      <div class="actions">
+        <a class="btn primary" href="./建筑_部分59.dxf" download>下载 DXF</a>
+        <a class="btn" href="./建筑_部分59.dxf_preview.png" download>下载预览图</a>
+      </div>
+    </div>
+
+    <div class="sheet">
+      <h2>建筑_部分60.dxf</h2>
+      <img src="./建筑_部分60.dxf_preview.png" alt="建筑_部分60 DXF 预览" />
+      <div class="actions">
+        <a class="btn primary" href="./建筑_部分60.dxf" download>下载 DXF</a>
+        <a class="btn" href="./建筑_部分60.dxf_preview.png" download>下载预览图</a>
+      </div>
+    </div>
+
+    <p class="note">文件来自本机转换产物，仅供核对。若页面打不开某个链接，请用「下载 ZIP」一次取走两张。</p>
+  </main>
+</body>
+</html>
