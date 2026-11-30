@@ -46,9 +46,10 @@ CORRECTIONS = [
     (re.compile(r"(?<=[\u4e00-\u9fff])问"), "间"),
     # Spacing mark and diameter: OCR often swaps these for lookalikes.
     (re.compile(r"[＠©Ⓡ®]"), "@"),
-    # Φ/Ø drawn as a stroked circle is read as a leading "0": 08钢筋, 050X3钢管, 06铁脚180长.
+    # Φ/Ø drawn as a stroked circle is read as a leading "0", "p" or "中":
+    # 08钢筋, 08 钢筋, 050X3钢管, p50X3不锈钢管, 06铁脚180长.
     (re.compile(
-        r"(?<![0-9A-Za-z.ØΦφ⌀])0(\d{1,3})"
+        r"(?<![0-9A-Za-z.ØΦφ⌀])[0pP中]\s?(\d{1,3}(?:\.\d)?)\s?"
         r"(?=(?:[Xx×*]\d)|钢筋|不锈钢|钢管|圆钢|螺纹|箍筋|盘圆|铁脚|扁铁|镀锌|钢板|套管)"
     ), r"Φ\1"),
     (re.compile(r"(?<=[\d.])[OoQ]+(?=[^A-Za-z]|[Mm](?![a-z])|$)"), lambda m: "0" * len(m.group(0))),
@@ -653,29 +654,49 @@ def _callout_pass(d: Drawing, cands: list[Shape], eng,
     return found
 
 
+CALLOUT_MIN_SCORE = 0.85
+
+
 def _merge_callouts(glyph: list[Found], callouts: list[Found]) -> list[Found]:
-    """Keep complete callout lines; drop glyph fragments that read the same strokes."""
-    out: list[Found] = []
-    covered: set[int] = set()
+    """Pick, per group of shared strokes, whichever reading is more complete.
 
-    def rank(f: Found):
-        return (len(CJK.findall(f.text)), len(f.text), f.score)
+    A callout replaces the glyph readings it overlaps only when it covers their
+    strokes and has at least as many Chinese characters; otherwise the glyph
+    readings stay. Callouts over strokes nobody read must look like real text.
+    """
+    def cjk(f: Found) -> int:
+        return len(CJK.findall(f.text))
 
-    for f in sorted(callouts, key=rank, reverse=True):
-        ids = {s.id for s in f.shapes}
-        if not ids or ids & covered:
+    def ids_of(f: Found) -> set[int]:
+        return {s.id for s in f.shapes}
+
+    owner: dict[int, int] = {}
+    for gi, g in enumerate(glyph):
+        for sid in ids_of(g):
+            owner[sid] = gi
+    dropped: set[int] = set()
+    taken: set[int] = set()
+    extra: list[Found] = []
+    for c in sorted(callouts, key=lambda f: (cjk(f), len(f.shapes), f.score), reverse=True):
+        cids = ids_of(c)
+        if not cids or cids & taken or c.score < CALLOUT_MIN_SCORE:
             continue
-        out.append(f)
-        covered |= ids
-    for f in glyph:
-        ids = {s.id for s in f.shapes}
-        if not ids:
+        rivals = {owner[s] for s in cids if s in owner} - dropped
+        if not rivals:
+            # New text: at least two Chinese characters, or a marked note like Φ8@200.
+            if cjk(c) >= 2 or (CALLOUT_MARK.search(c.text) and len(c.text) >= 3 and c.score >= 0.9):
+                extra.append(c)
+                taken |= cids
             continue
-        if len(ids & covered) / len(ids) >= 0.4:
-            continue
-        out.append(f)
-        covered |= ids
-    return out
+        rival_ids = set().union(*(ids_of(glyph[i]) for i in rivals))
+        contained = all(len(ids_of(glyph[i]) & cids) >= 0.8 * len(ids_of(glyph[i])) for i in rivals)
+        more_complete = (cjk(c) >= sum(cjk(glyph[i]) for i in rivals)
+                         and len(c.text.replace(" ", "")) >= sum(len(glyph[i].text.replace(" ", "")) for i in rivals))
+        if contained and more_complete and len(cids) >= 0.9 * len(rival_ids) and len(rivals) + cjk(c) > 1:
+            dropped |= rivals
+            extra.append(c)
+            taken |= cids | rival_ids
+    return [g for i, g in enumerate(glyph) if i not in dropped] + extra
 
 
 def recognize(d: Drawing, consumed: set[int], progress: Callable[[float], None] | None = None,
