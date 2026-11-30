@@ -200,12 +200,23 @@ def _span_key(a: Vec, b: Vec) -> tuple:
     return tuple(sorted(((round(a[0], 1), round(a[1], 1)), (round(b[0], 1), round(b[1], 1)))))
 
 
+# Callouts like 3X40 / 50x10 / 水泥钉@300 are not linear-dimension labels.
+_CALLOUT = re.compile(r"[@＠]|[\u3400-\u9fff]|\d\s*[×xX*]\s*\d")
+
+
+def _is_dim_label(text: str) -> bool:
+    """True when the string is a dimension number, not a material/rebar callout."""
+    return not _CALLOUT.search(text)
+
+
 def _value_options(text: str, expected: float | None) -> list[tuple[str, int, int]]:
     """Ways to read a dimension value from text: (value text, start, end) within it.
 
     Without an expected value any number goes.  With one, the number must agree with it,
     and a run of digits that two crowded dimensions were read into may be split in two.
     """
+    if not _is_dim_label(text):
+        return []
     pv = parse_value(text)
     if pv is None:
         return []
@@ -586,6 +597,12 @@ def recognize(d: Drawing, consumed: set[int], used_texts: set[int], max_arrow: f
 
     emitted: dict[int, int] = defaultdict(int)
 
+    def tick_only(c: _Cand) -> bool:
+        return c.ends[0].kind == "tick" and c.ends[1].kind == "tick"
+
+    def has_extension(c: _Cand) -> bool:
+        return extension(c, c.a) is not None or extension(c, c.b) is not None
+
     def emit(c: _Cand, text: str, text_pos: Vec, text_height: float, text_rotation: float) -> None:
         a, b = c.a, c.b
         ang = angle_of(sub(b, a))
@@ -626,6 +643,9 @@ def recognize(d: Drawing, consumed: set[int], used_texts: set[int], max_arrow: f
 
     for ci, c in enumerate(cands):
         if ci in assigned:
+            # OCR/stroke rebuild: hatch diagonals look like ticks; need a real extension.
+            if again and tick_only(c) and not has_extension(c):
+                continue
             tid, (val, st, en) = assigned[ci]
             t = texts[tid]
             emit(c, val, _part_anchor(t, st, en), t.height, t.rotation)
@@ -691,6 +711,8 @@ def recognize(d: Drawing, consumed: set[int], used_texts: set[int], max_arrow: f
             d.glyph_dims = 0  # type: ignore[attr-defined]
             done: set[int] = set()
             for _s, ci, run in found:
+                if tick_only(cands[ci]) and not has_extension(cands[ci]):
+                    continue
                 chars = [table.get(cl) for cl in run.classes]  # type: ignore[attr-defined]
                 if None in chars:
                     continue
@@ -707,6 +729,8 @@ def recognize(d: Drawing, consumed: set[int], used_texts: set[int], max_arrow: f
             rest = [ci for ci in range(len(cands)) if ci not in assigned and ci not in done]
             rest.sort(key=lambda ci: -dist(cands[ci].a, cands[ci].b))
             for ci in rest:
+                if tick_only(cands[ci]) and not has_extension(cands[ci]):
+                    continue
                 a, b, u, n = frame(cands[ci])
                 ln = dist(a, b)
                 hit = stroketext.read_expected(grid, pool, consumed, a, b, u, n, ln, h_ref,

@@ -249,7 +249,8 @@ class Writer:
             natural = t.height * sum(_advance(ch) for ch in t.text)
             a["width"] = round(min(2.0, max(0.4, t.width / natural)), 3)
         self.counts["TEXT"] += 1
-        return target.add_text(t.text, height=t.height * self.s, dxfattribs=a)
+        # SHX (simplex + gbcbig) has no Unicode Ø/Φ; %%c is the CAD diameter mark.
+        return target.add_text(_dxf_symbols(t.text), height=t.height * self.s, dxfattribs=a)
 
     # -- dimensions -----------------------------------------------------------------
     def setup_dimstyle(self) -> None:

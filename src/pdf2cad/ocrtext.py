@@ -40,7 +40,15 @@ CORRECTIONS = [
     (re.compile(r"[再而币西](?=水管|水斗|水口)"), "雨"),
     (re.compile(r"羊见"), "详见"),
     (re.compile(r"留润"), "留洞"),
+    (re.compile(r"见留洞?图"), "见图"),
     (re.compile(r"(?<=[\u4e00-\u9fff])问"), "间"),
+    # Spacing mark and diameter: OCR often swaps these for lookalikes.
+    (re.compile(r"[＠©Ⓡ®]"), "@"),
+    # Φ/Ø drawn as a stroked circle is read as a leading "0": 08钢筋, 050X3钢管, 020不锈钢管@750.
+    (re.compile(
+        r"(?<![0-9A-Za-z.ØΦφ⌀])0(\d{1,3})"
+        r"(?=(?:[Xx×*]\d)|钢筋|不锈钢|钢管|圆钢|螺纹|箍筋|盘圆)"
+    ), r"Φ\1"),
     (re.compile(r"(?<=[\d.])[OoQ]+(?=[^A-Za-z]|[Mm](?![a-z])|$)"), lambda m: "0" * len(m.group(0))),
     (re.compile(r"^[Il|](?=CH=)"), ""),
 ]
