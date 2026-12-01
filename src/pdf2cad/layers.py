@@ -110,8 +110,13 @@ _TITLE = re.compile(r"(?:平面图|立面图|剖面图|大样图?|详图|节点|
 _NOTE_HEAD = re.compile(r"^(?:注|说明|备注)\s*[:：]|^\d{1,2}\s*[.、．]\s*[\u4e00-\u9fff]")
 _CJK = re.compile(r"[\u4e00-\u9fff]")
 _DOOR = re.compile(r"^[A-Z]{0,4}[MC][甲乙丙丁]?(?:-\d{1,3}[a-z]?|\d{3,5}[a-zA-Z]?)$")
+# Elevator, stair and similar tags drawn in the same symbol (EL-1, ST-2, WC-3).
+_TAG = re.compile(r"^[A-Z]{1,3}-\d{1,3}[a-zA-Z]?$")
+# A door number with OCR debris or a neighbouring word: ",M1022", "M1522 排风".
+_DOOR_IN = re.compile(r"(?<![A-Za-z0-9])[A-Z]{0,3}[MC][甲乙丙丁]?\d{4}(?![\d.])")
 _ROOM_END = re.compile(
-    r"(?:室|间|厅|房|道|廊|台|井|库|区|堂|梯|所|站|馆|店|院|池|坑|仓|位|阳台|露台|平台|前室|门斗|大堂|电梯|楼梯)"
+    r"(?:室|间|厅|房|道|廊|台|井|库|区|堂|梯|所|站|馆|店|院|池|坑|仓|位|阳台|露台|平台|前室|门斗|大堂|电梯|楼梯"
+    r"|中心|强电|弱电|辅助|储藏|管井|设备)"
     r"(?:\s*[0-9A-Za-z]{1,3})?$"
 )
 _ROOM_BODY = re.compile(r"^[\u4e00-\u9fff（）()]{1,10}")
@@ -168,10 +173,12 @@ def text_role(text: str, discipline: str, sheet_type: str = "") -> str:
         return "elevation"
     if _AREA.search(compact) and not _ROOM_BODY.match(compact):
         return "area"
-    if _SCALE_ONLY.match(compact) or (len(compact) <= 24 and _TITLE.search(compact)):
+    if _SCALE_ONLY.match(compact) or (
+        len(compact) <= 16 and _TITLE.search(compact) and not re.search(r"[，,。;；]|见", compact)
+    ):
         return "title"
     if discipline in ("建筑", "其他/未知", ""):
-        if _DOOR.match(compact):
+        if _DOOR.match(compact) or _TAG.match(compact) or (len(compact) <= 16 and _DOOR_IN.search(compact)):
             return "door"
         if len(compact) <= 12 and _ROOM_BODY.match(compact) and (
             _ROOM_END.search(_AREA.sub("", compact)) or _AREA.search(compact)
@@ -287,7 +294,6 @@ class LayerPlan:
         sheet = d.sheet_meta or {}
         self.discipline = str(sheet.get("discipline") or "其他/未知")
         self.sheet_type = str(sheet.get("sheet_type") or "")
-        self.title_blocks = [tuple(b) for b in (getattr(d, "title_blocks", None) or [])]
         self.views: list[_View] = []
         for v in d.view_meta or []:
             box = v.get("bbox_mm") or v.get("bbox")
@@ -298,6 +304,12 @@ class LayerPlan:
                 disc = self.discipline
             self.views.append(_View(tuple(float(c) for c in box), disc, str(v.get("sheet_type") or ""),
                                     str(v.get("title") or "")))
+        # Dense lettering inside a plan can look like a title block; only boxes clear of
+        # every view are taken as one.
+        self.title_blocks = [
+            tuple(b) for b in (getattr(d, "title_blocks", None) or [])
+            if not any(_inside(_center(b), v.bbox) for v in self.views)
+        ]
         consumed = consumed or set()
         self.frames = frame_ids(d, consumed)
         per_view: list[dict[float, float]] = [dict() for _ in self.views]
