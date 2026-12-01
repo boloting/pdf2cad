@@ -6,7 +6,7 @@ import pytest
 from drawings import Page, filled_tick
 from pdf2cad import measure
 from pdf2cad.convert import Options, convert_bytes
-from pdf2cad.writer import DIM_REVIEW_LAYER
+from pdf2cad.layers import roles_in
 
 SHRINK = 0.96  # printed "fit to page" at about 1:104 of a 1:100 sheet
 
@@ -66,15 +66,16 @@ def test_conflicting_label_is_flagged_not_forced(conflict):
     check = r.report.dimension_check
     assert [c["text"] for c in check["conflicts"]] == ["6050"]
     assert check["conflicts"][0]["drawn"] == pytest.approx(6000, abs=0.01)
-    assert any("PDF_标注_待核对" in w and "6050" in w for w in r.report.warnings)
+    assert any("标注-待核对" in w and "6050" in w for w in r.report.warnings)
     doc = reload(r)
     dims = list(doc.modelspace().query("DIMENSION"))
-    flagged = [d for d in dims if d.dxf.layer == DIM_REVIEW_LAYER]
+    roles = roles_in(doc)
+    flagged = [d for d in dims if roles.get(d.dxf.layer) == "dim_review"]
     assert len(flagged) == 1
     # Keeps the drawn length and shows the printed number for a person to check.
     assert flagged[0].dxf.text == "6050"
     assert flagged[0].get_measurement() == pytest.approx(6000, abs=1e-6)
-    accepted = sorted(d.get_measurement() for d in dims if d.dxf.layer != DIM_REVIEW_LAYER)
+    accepted = sorted(d.get_measurement() for d in dims if roles.get(d.dxf.layer) != "dim_review")
     assert accepted == pytest.approx([2400, 3000, 3000], abs=1e-6)
 
 

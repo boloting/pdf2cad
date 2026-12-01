@@ -312,6 +312,7 @@ class Drawing:
     page_meta: dict = field(default_factory=dict)
     sheet_meta: dict = field(default_factory=dict)
     view_meta: list[dict] = field(default_factory=list)
+    title_blocks: list[tuple[float, float, float, float]] = field(default_factory=list)
 
 
 def translate_rotate(offset: Vec, deg: float) -> Transform:

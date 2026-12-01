@@ -10,6 +10,7 @@ from drawings import (
 )
 from pdf2cad.model import LinearDim
 from pdf2cad.writer import infer_dimtad
+from pdf2cad.layers import roles_in
 from pdf2cad.convert import Options, convert_bytes
 from pdf2cad.extract import bezier_to_arc
 from pdf2cad.dims import parse_value
@@ -107,7 +108,8 @@ def test_outlined_digits_chain_and_fit_to_page_scale():
     doc = reload(r)
     msp = doc.modelspace()
     # glyph strokes, ticks and the two row lines are all absorbed into the dimensions
-    assert len([e for e in msp.query("LWPOLYLINE") if e.dxf.layer != "PDF_视图"]) == 0
+    roles = roles_in(doc)
+    assert len([e for e in msp.query("LWPOLYLINE") if roles.get(e.dxf.layer) != "views"]) == 0
     assert len(msp.query("HATCH")) == 0
     measures = sorted(round(d.get_measurement()) for d in msp.query("DIMENSION"))
     assert measures == sorted(int(v) for v in hx + vy)
@@ -200,12 +202,12 @@ def test_exploded_axes_and_bubbles():
     assert sorted(b.label for b in r.drawing.axis_bubbles) == sorted(labels)
     doc = reload(r)
     msp = doc.modelspace()
-    axes = [e for e in msp.query("LINE") if e.dxf.layer == "PDF_轴线" and e.dxf.linetype != "BYLAYER"]
+    axes = [e for e in msp.query("LINE") if roles_in(doc).get(e.dxf.layer) == "axis" and e.dxf.linetype != "BYLAYER"]
     assert len(axes) == 6
     assert all(e.dxf.start.distance(e.dxf.end) > 90 * 100 for e in axes)
     assert not [e for e in msp.query("LINE") if e.dxf.start.distance(e.dxf.end) < 700]
     tags = {}
-    for ins in msp.query("INSERT[layer=='PDF_轴号']"):
+    for ins in (i for i in msp.query("INSERT") if roles_in(doc).get(i.dxf.layer) == "bubble"):
         tags.update({a.dxf.tag: a.dxf.text for a in ins.attribs})
     assert tags.get("分子") == "1" and tags.get("分母") == "2"
 
@@ -392,7 +394,10 @@ def test_hatches_drawn_under_geometry_when_pdf_fills_are_background():
 def test_plan_layers_without_ocg(plan):
     rep = plan.report
     assert not rep.pdf_layers
-    assert {"PDF_标注", "PDF_文字", "PDF_填充"} <= set(rep.layers)
+    assert {"建-标注", "建-填充"} <= set(rep.layers)
+    assert {"dim", "hatch"} <= set(rep.layer_roles.values())
+    assert all(rep.layer_roles.get(n) for n in rep.layers if n not in ("0", "Defpoints"))
+    assert {"cut", "visible", "thin"} <= set(rep.layer_roles.values())
     assert any("图层" in w for w in rep.warnings)
 
 

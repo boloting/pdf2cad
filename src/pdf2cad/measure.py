@@ -19,9 +19,8 @@ from statistics import median
 
 import ezdxf
 
-from .axes import AXIS_LAYER, BUBBLE_LAYER
 from .dims import parse_value
-from .writer import DIM_REVIEW_LAYER
+from .layers import roles_in
 
 _UNITS = {0: "无单位", 1: "英寸", 2: "英尺", 4: "毫米", 5: "厘米", 6: "米"}
 _ENDPOINT_TOL = 1.0  # mm: a dimension end this close to an axis line measures that axis
@@ -123,11 +122,21 @@ def _dims(msp) -> list[dict]:
         axis = 0 if min(ang, 180 - ang) < 1 else 1 if abs(ang - 90) < 1 else None
         rows.append({
             "measured": float(measured), "label": label, "text": raw, "live": live,
-            "review": e.dxf.layer == DIM_REVIEW_LAYER, "layer": e.dxf.layer, "axis": axis,
+            "review": _role(msp, e.dxf.layer) == "dim_review", "layer": e.dxf.layer, "axis": axis,
             "ends": (p1[axis], p2[axis]) if axis is not None else None,
             "p1": (float(p1.x), float(p1.y)), "p2": (float(p2.x), float(p2.y)),
         })
     return rows
+
+
+_ROLES: list = [None, {}]
+
+
+def _role(msp, layer: str) -> str:
+    doc = msp.doc
+    if _ROLES[0] is not doc:
+        _ROLES[:] = [doc, roles_in(doc)]
+    return _ROLES[1].get(layer, "")
 
 
 def _dim_stats(dims: list[dict]) -> dict:
@@ -218,10 +227,10 @@ def _seg_in_bbox(a, b, bbox) -> bool:
 
 
 def _read_views(msp) -> list[dict]:
-    """View frames written by the converter: layer PDF_视图 plus PDF2CAD xdata."""
+    """View frames written by the converter: the views layer plus PDF2CAD xdata."""
     found = []
     for e in msp.query("LWPOLYLINE"):
-        if e.dxf.layer != "PDF_视图":
+        if _role(msp, e.dxf.layer) != "views":
             continue
         try:
             tags = list(e.get_xdata("PDF2CAD"))
@@ -264,7 +273,7 @@ def _axes(msp, bbox=None) -> dict[int, dict[str, list[float]]]:
     """Axis label -> drawn positions, per measured axis (0 = vertical lines, positions in X)."""
     lines = []
     for e in msp.query("LINE"):
-        if e.dxf.layer != AXIS_LAYER:
+        if _role(msp, e.dxf.layer) != "axis":
             continue
         a, b = e.dxf.start, e.dxf.end
         if bbox is not None and not _seg_in_bbox((a.x, a.y), (b.x, b.y), bbox):
@@ -275,7 +284,7 @@ def _axes(msp, bbox=None) -> dict[int, dict[str, list[float]]]:
             lines.append((1, a.y, (a.x, a.y), (b.x, b.y)))
     out: dict[int, dict[str, list[float]]] = {0: defaultdict(list), 1: defaultdict(list)}
     for ins in msp.query("INSERT"):
-        if ins.dxf.layer != BUBBLE_LAYER:
+        if _role(msp, ins.dxf.layer) != "bubble":
             continue
         label = _bubble_label(ins)
         if not label:
@@ -356,9 +365,9 @@ def _axis_stats(msp, dims: list[dict], gap, bbox=None) -> dict:
 
 # -- walls -------------------------------------------------------------------------
 
-def _segments(msp, skip=(AXIS_LAYER, BUBBLE_LAYER), bbox=None):
+def _segments(msp, skip=("axis", "bubble"), bbox=None):
     for e in msp:
-        if e.dxf.layer in skip or e.dxf.layer in ("PDF_视图", "PDF_来源"):
+        if _role(msp, e.dxf.layer) in (*skip, "views", "source"):
             continue
         if e.dxftype() == "LINE":
             a = (e.dxf.start.x, e.dxf.start.y)
