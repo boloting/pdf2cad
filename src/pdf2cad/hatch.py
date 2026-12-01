@@ -548,9 +548,12 @@ def recognize_pattern(d: Drawing, consumed: set[int], min_lines: int = 4) -> Non
     used: set[int] = set()
     # Exact half-degree bins first; then what is left, with the scatter of short lines
     # whose rounded coordinates tilt them by up to a degree.
-    def take(parts, style):
+    def take(parts, style, scattered=False):
         for part in parts:
             for fam in _families(part, min_lines):
+                if scattered and len({round(line_angle(s.segs[0].start(), s.segs[0].end()) % 180 * 2) % 360 for s in fam}) < 2:
+                    # Parallel to the half degree: the first pass judged these already.
+                    continue
                 h = _pattern_hatch(fam, style, loops)
                 if h is not None:
                     found.append((h, fam, h.loops[0]))
@@ -567,7 +570,7 @@ def recognize_pattern(d: Drawing, consumed: set[int], min_lines: int = 4) -> Non
         angle = {s.id: a for a, s in left}
         for area in _components([s for _a, s in left], 5.0):
             if len(area) >= min_lines:
-                take(_angle_chains([(angle[s.id], s) for s in area]), style)
+                take(_angle_chains([(angle[s.id], s) for s in area]), style, scattered=True)
 
     # Cross hatching: two families with the same boundary become one pattern.
     merged: list[tuple[Hatch, list[Shape]]] = []
@@ -745,10 +748,10 @@ def fit_regions(d: Drawing, consumed: set[int]) -> None:
     lines, tree = _edge_lines(d, consumed)
     out: list[Hatch] = []
     solids: dict[tuple, list] = defaultdict(list)
-    dots: dict[tuple, list[list[Seg]]] = defaultdict(list)
+    dots: dict[tuple, list[Hatch]] = defaultdict(list)
     for h in d.hatches:
         if h.solid and getattr(h, "tiny", False):
-            dots[(h.color, h.layer)].extend(h.loops)
+            dots[(h.color, h.layer)].append(h)
             continue
         if h.solid:
             area = _rebuild(h.loops)
@@ -776,18 +779,22 @@ def fit_regions(d: Drawing, consumed: set[int]) -> None:
                 h = Hatch(loops=[], solid=True, color=base.color, layer=base.layer)
                 region = _snap_region(piece, lines, tree, GAP) if lines else None
                 out.extend(_split(h, region if region is not None else piece))
-    for (color, layer), loops in dots.items():
-        out.extend(_dot_hatches(loops, color, layer, lines, tree))
+    for (color, layer), tiny in dots.items():
+        patterns, used = _dot_hatches([lp for h in tiny for lp in h.loops], color, layer, lines, tree)
+        out.extend(patterns)
+        for h in tiny:
+            h.loops = [lp for lp in h.loops if id(lp) not in used]
+            if h.loops:
+                out.append(h)
     d.hatches = out
 
 
 MIN_DOTS = 12
 
 
-def _dot_hatches(loops: list[list[Seg]], color, layer, lines, tree) -> list[Hatch]:
-    """Dots on a square-ish lattice (DOTS, gravel, planting) become one pattern per area.
-
-    Dots that do not line up stay as small solid fills.
+def _dot_hatches(loops: list[list[Seg]], color, layer, lines, tree) -> tuple[list[Hatch], set[int]]:
+    """Dots on a lattice (DOTS) become one pattern per area; returns those and the ids
+    of the dot loops they replace. Dots that do not line up stay small solid fills.
     """
     from shapely.geometry import box
     from shapely.ops import unary_union
@@ -800,7 +807,7 @@ def _dot_hatches(loops: list[list[Seg]], color, layer, lines, tree) -> list[Hatc
         b = bbox(poly)
         pts.append(((b[0] + b[2]) / 2, (b[1] + b[3]) / 2, lp))
     if len(pts) < MIN_DOTS:
-        return [Hatch(loops=loops, solid=True, color=color, layer=layer)] if loops else []
+        return [], set()
     grid: Grid[int] = Grid(2.0)
     for i, (x, y, _lp) in enumerate(pts):
         grid.insert((x, y, x, y), i)
@@ -811,15 +818,15 @@ def _dot_hatches(loops: list[list[Seg]], color, layer, lines, tree) -> list[Hatc
         if ds:
             nn.append(min(ds))
     if not nn:
-        return [Hatch(loops=loops, solid=True, color=color, layer=layer)]
+        return [], set()
     step = median(nn)
     out: list[Hatch] = []
-    leftover: list[list[Seg]] = []
+    used: set[int] = set()
     for comp in _point_components(pts, 1.6 * step):
         fam = _dot_lattice(comp) if len(comp) >= MIN_DOTS else None
         if fam is None:
-            leftover.extend(p[2] for p in comp)
             continue
+        used.update(id(p[2]) for p in comp)
         hx, hy = -fam.dashes[1] * 0.55, fam.spacing * 0.55
         seed = unary_union([box(x - hx, y - hy, x + hx, y + hy) for x, y, _ in comp])
         region = _snap_region(seed, lines, tree, max(hx, hy) * 2) if lines else None
@@ -827,9 +834,7 @@ def _dot_hatches(loops: list[list[Seg]], color, layer, lines, tree) -> list[Hatc
         h.line_width = 0.0  # type: ignore[attr-defined]
         _name_pattern(h)
         out.extend(_split(h, region if region is not None else seed))
-    if leftover:
-        out.append(Hatch(loops=leftover, solid=True, color=color, layer=layer))
-    return out
+    return out, used
 
 
 def _point_components(pts: list, reach: float) -> list[list]:
