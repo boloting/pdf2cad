@@ -10,6 +10,7 @@ from pathlib import Path
 import pymupdf
 
 from .convert import Options, convert_page
+from .layers import PROFILES, load_overrides
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -28,8 +29,22 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--no-ocr", action="store_true", help="不用文字识别还原转曲文字")
     p.add_argument("--ocr", action="store_true", help="即使 PDF 里有文字对象，也对转曲文字做识别")
     p.add_argument("--text-height-factor", type=float, default=0.7, help="字高 = PDF 字号 × 该系数（默认 0.7）")
+    p.add_argument(
+        "--layers", choices=PROFILES, default="standard",
+        help="图层命名：standard = 按专业和角色分层（建-剖切线、建-标高、电-线路…，默认）；"
+             "legacy = 旧版按颜色和线宽命名（PDF_000000_0.15…）",
+    )
+    p.add_argument(
+        "--layer-map", type=Path,
+        help="图层映射 JSON，改默认层名、颜色或是否打印，如 {\"建-剖切线\": \"建-墙体\"}",
+    )
     p.add_argument("--json", action="store_true", help="以 JSON 输出识别报告")
     args = p.parse_args(argv)
+    try:
+        layer_map = load_overrides(args.layer_map)
+    except (OSError, ValueError) as e:
+        print(f"图层映射文件有误: {e}", file=sys.stderr)
+        return 2
 
     if not args.pdf.exists():
         print(f"找不到文件: {args.pdf}", file=sys.stderr)
@@ -48,6 +63,7 @@ def main(argv: list[str] | None = None) -> int:
                 page=i, scale=args.scale, dimensions=not args.no_dims, hatches=not args.no_hatch,
                 blocks=not args.no_blocks, text_height_factor=args.text_height_factor,
                 ocr=False if args.no_ocr else (True if args.ocr else "auto"),
+                layer_profile=args.layers, layer_map=layer_map,
             )
             try:
                 result = convert_page(doc, opts)
