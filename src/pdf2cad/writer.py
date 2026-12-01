@@ -527,9 +527,10 @@ class Writer:
                 off = (round(off[0], 6), round(off[1], 6))
                 lines.append([round(f.angle, 6), self.X(f.base), off, [round(v * self.s, 6) for v in f.dashes]])
             hatch.set_pattern_fill(h.name, color=aci, angle=0.0, scale=1.0, definition=lines)
-            hatch.dxf.pattern_scale = h.pattern_scale * self.s if h.name.startswith("ANSI") else 1.0
-            if h.name.startswith("ANSI"):
-                hatch.dxf.pattern_angle = (h.families[0].angle - 45) % 360
+            named = h.name != "USER"
+            hatch.dxf.pattern_scale = h.pattern_scale * self.s if named else 1.0
+            if named:
+                hatch.dxf.pattern_angle = h.pattern_angle
             if "true_color" in ca:
                 hatch.dxf.true_color = ca["true_color"]
         self.counts["HATCH"] += 1
