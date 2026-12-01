@@ -249,7 +249,8 @@ class Writer:
             natural = t.height * sum(_advance(ch) for ch in t.text)
             a["width"] = round(min(2.0, max(0.4, t.width / natural)), 3)
         self.counts["TEXT"] += 1
-        return target.add_text(t.text, height=t.height * self.s, dxfattribs=a)
+        # SHX (simplex + gbcbig) has no Unicode Ø/Φ; %%c is the CAD diameter mark.
+        return target.add_text(_dxf_symbols(t.text), height=t.height * self.s, dxfattribs=a)
 
     # -- dimensions -----------------------------------------------------------------
     def setup_dimstyle(self) -> None:
@@ -465,9 +466,17 @@ class Writer:
                 ov["dimasz"] = asz
             self.msp.add_leader([self.X(v) for v in ld.vertices], dimstyle=style, override=ov, dxfattribs=a)
             self.counts["LEADER"] += 1
-            t = getattr(ld, "text_item", None)
+            t = ld.text_item
             if t is not None:
                 self.text(self.msp, t, layer_kind="dim").dxf.layer = a["layer"]
+            elif ld.text and ld.text.strip():
+                # Fallback when an older path left text without a TextItem.
+                a2 = dict(a)
+                a2.update(style=TEXT_STYLE, insert=self.X(ld.text_pos), rotation=ld.text_rotation)
+                self.msp.add_text(
+                    _dxf_symbols(ld.text), height=self.L(ld.text_height), dxfattribs=a2,
+                )
+                self.counts["TEXT"] += 1
 
     # -- hatches --------------------------------------------------------------------
     def hatch(self, h: Hatch) -> None:

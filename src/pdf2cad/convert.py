@@ -204,7 +204,7 @@ def convert_page(doc: pymupdf.Document, opts: Options) -> Result:
     axis_counts = axes.recognize(d, consumed, used_texts, eng)
     if want_ocr:
         if ocrtext.available():
-            ocr_counts = ocrtext.recognize(d, consumed, opts.progress)
+            ocr_counts = ocrtext.recognize(d, consumed, opts.progress, page=page)
             if opts.dimensions and ocr_counts["text"]:
                 # OCR labels on overall chains beat a wrong stroke-glyph scale (e.g. every
                 # short module misread as the same digits → 1:25 instead of 1:150).
