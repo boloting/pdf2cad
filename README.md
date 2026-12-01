@@ -130,6 +130,8 @@ uv run pytest
 
 `examples/sample.pdf` 是示例图纸（安装板，1:2），`examples/sample.dxf` 是它的转换结果。重新生成示例：`uv run python -m pdf2cad.sample examples/sample.pdf`。
 
+试跑样例（DXF、预览图、检查报告）在 `samples/`：`samples/floor1` 是一层平面图，`samples/detail59-60` 是建筑详图 59/60。
+
 ## 工作原理
 
 1. **提取**（`extract.py`）：用 PyMuPDF 读取页面路径和逐字文字，统一成纸面毫米、y 轴向上的坐标。四段贝塞尔圆拟合回圆或圆弧，同一基线上的字符合并成字符串。
