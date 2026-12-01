@@ -3,11 +3,28 @@
 from __future__ import annotations
 
 import math
+from functools import lru_cache
+from pathlib import Path
 
 import pymupdf
 
 MM = 72 / 25.4
 W, H = 297, 210
+_WQY = Path(__file__).resolve().parent / "fonts" / "wqy-microhei.ttc"
+
+
+@lru_cache(maxsize=1)
+def _cjk_face():
+    """CJK outlines for OCR fixtures; use the vendored WenQuanYi file so CI needs no system fonts."""
+    from ezdxf.fonts import fonts
+
+    if not _WQY.is_file():
+        raise FileNotFoundError(f"missing test font {_WQY}")
+    fonts.font_manager.scan_folder(_WQY.parent)
+    face = fonts.find_best_match(family="WenQuanYi Micro Hei")
+    if face is None or not face.filename:
+        face = fonts.FontFace(filename=str(_WQY), family="WenQuanYi Micro Hei")
+    return face
 
 
 class Page:
@@ -240,9 +257,8 @@ def outlined_text_pdf(items, lines=()) -> bytes:
     items: (text, (x, y), height, rotation in degrees); lines: extra (start, end) strokes.
     """
     from ezdxf.addons import text2path
-    from ezdxf.fonts import fonts
 
-    face = fonts.FontFace(family="WenQuanYi Micro Hei")
+    face = _cjk_face()
     pg = Page()
     for text, (x, y), h, rot in items:
         c, s = math.cos(math.radians(rot)), math.sin(math.radians(rot))
@@ -263,9 +279,8 @@ def outlined_text_pdf(items, lines=()) -> bytes:
 
 def _outline(pg: Page, text, center, h):
     from ezdxf.addons import text2path
-    from ezdxf.fonts import fonts
 
-    paths = text2path.make_paths_from_str(text, fonts.FontFace(family="WenQuanYi Micro Hei"), size=h)
+    paths = text2path.make_paths_from_str(text, _cjk_face(), size=h)
     pts = [p for path in paths for p in path.flattening(0.02)]
     cx = (min(p.x for p in pts) + max(p.x for p in pts)) / 2
     cy = (min(p.y for p in pts) + max(p.y for p in pts)) / 2
