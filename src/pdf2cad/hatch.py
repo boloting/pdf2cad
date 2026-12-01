@@ -15,6 +15,7 @@ from .spatial import Grid
 
 ON_TOL = 0.12
 TINY_FILL = 1.0
+MIN_SPACING = 0.25
 
 
 def _is_white(c) -> bool:
@@ -102,6 +103,7 @@ def recognize_solid(d: Drawing, consumed: set[int]) -> None:
             key = (fill, group[0].style.layer, int(b[0] // 50), int(b[1] // 50))
             if key not in tiny:
                 tiny[key] = Hatch(loops=[], solid=True, color=fill, layer=group[0].style.layer)
+                tiny[key].tiny = True  # type: ignore[attr-defined]
                 d.hatches.append(tiny[key])
             tiny[key].loops.extend(s.segs for s in group)
         else:
@@ -117,13 +119,16 @@ def _families(lines: list[Shape], min_lines: int) -> list[list[Shape]]:
     """Split parallel same-style lines into clusters of evenly spaced lines."""
     if len(lines) < min_lines:
         return []
-    ang = line_angle(lines[0].segs[0].start(), lines[0].segs[0].end())
+    # Lines in a group differ by up to a degree; short ones are the least precise.
+    ref = max(lines, key=lambda s: s.segs[0].length)  # type: ignore[union-attr]
+    ang = line_angle(ref.segs[0].start(), ref.segs[0].end())
     r = math.radians(ang)
     u = (math.cos(r), math.sin(r))
     n = (-u[1], u[0])
 
     def off(s: Shape) -> float:
-        return dot(s.segs[0].start(), n)
+        a, b = s.segs[0].start(), s.segs[0].end()
+        return dot(((a[0] + b[0]) / 2, (a[1] + b[1]) / 2), n)
 
     items = sorted(lines, key=off)
     offs = [off(s) for s in items]
@@ -140,10 +145,11 @@ def _families(lines: list[Shape], min_lines: int) -> list[list[Shape]]:
     while i < len(diffs):
         s = diffs[i]
         j = i
-        while j + 1 < len(diffs) and abs(diffs[j + 1] - s) <= max(0.03, 0.05 * s):
+        while j + 1 < len(diffs) and abs(diffs[j + 1] - s) <= max(0.04, 0.05 * s):
             j += 1
         count = j - i + 2
-        if count >= min_lines and s >= 0.3:
+        # PDF coordinates are rounded: ANSI31 at 1:100 (0.3175) can measure 0.299.
+        if count >= min_lines and median(diffs[i:j + 1]) >= MIN_SPACING:
             lo, hi = uniq[i] - 0.01, uniq[j + 1] + 0.01
             fam = [x for x in items if lo <= off(x) <= hi]
             # Short pieces that merely line up (curved symbols repeated side by side) are
@@ -490,6 +496,34 @@ def _rebuild(loops: list[list[Seg]]):
     return area
 
 
+def _pattern_hatch(fam: list[Shape], style: Style, loops: list[Shape]) -> Hatch | None:
+    ref = max(fam, key=lambda s: s.segs[0].length)  # type: ignore[union-attr]
+    pts = _endpoints(fam)
+    r = math.radians(line_angle(ref.segs[0].start(), ref.segs[0].end()))
+    u = (math.cos(r), math.sin(r))
+    n = (-u[1], u[0])
+    mids = [((s.segs[0].start()[0] + s.segs[0].end()[0]) / 2, (s.segs[0].start()[1] + s.segs[0].end()[1]) / 2) for s in fam]
+    offs = sorted({round(dot(m, n), 4) for m in mids})
+    diffs = sorted(b - a for a, b in zip(offs, offs[1:]) if b - a > 0.02)
+    spacing = diffs[len(diffs) // 2]
+    strips = _boundary_from_strips(fam, u, spacing)
+    boundary = _boundary_from_loops(pts, loops) or _boundary_from_hull(pts) or _boundary_from_sweep(fam, u)
+    if boundary is not None and strips is not None:
+        # A drawn outline that also takes in unhatched ground is the wrong one.
+        extra = _rebuild(boundary).difference(_rebuild(strips).buffer(spacing))
+        if extra.area > 0.03 * _rebuild(strips).area + 4 * spacing * spacing:
+            boundary = None
+    boundary = boundary or strips
+    if boundary is None:
+        return None
+    h = Hatch(
+        loops=boundary, solid=False, color=style.color, layer=style.layer,
+        families=[HatchFamily(math.degrees(r) % 180, ref.segs[0].start(), spacing)],
+    )
+    h.line_width = style.width  # type: ignore[attr-defined]
+    return h
+
+
 def recognize_pattern(d: Drawing, consumed: set[int], min_lines: int = 4) -> None:
     lines = [
         s for s in d.shapes
@@ -500,49 +534,43 @@ def recognize_pattern(d: Drawing, consumed: set[int], min_lines: int = 4) -> Non
     per_path: dict[int, int] = defaultdict(int)
     for s in lines:
         per_path[s.path_id] += 1
-    groups: dict[tuple, list[Shape]] = defaultdict(list)
+    by_src: dict[tuple, list[tuple[float, Shape]]] = defaultdict(list)
     for s in lines:
-        a = line_angle(s.segs[0].start(), s.segs[0].end())
+        a = line_angle(s.segs[0].start(), s.segs[0].end()) % 180
         pid = s.path_id if per_path[s.path_id] >= min_lines else -1
-        groups[(s.style, round(a * 2) / 2 % 180, pid)].append(s)
+        by_src[(s.style, pid)].append((a, s))
     loops = [
         s for s in d.shapes
         if s.id not in consumed and s.closed and (len(s.segs) > 1 or s.is_circle)
     ]
 
     found: list[tuple[Hatch, list[Shape], list[Seg] | None]] = []
-    split: list[tuple[Style, list[Shape]]] = []
-    for (style, _ang, pid), group in groups.items():
-        # Lines from separate paths: keep areas apart so their spacings do not interleave.
-        parts = [group] if pid != -1 else _components(group, 5.0)
-        split.extend((style, g) for g in parts)
-    for style, group in split:
-        for fam in _families(group, min_lines):
-            pts = _endpoints(fam)
-            r = math.radians(line_angle(fam[0].segs[0].start(), fam[0].segs[0].end()))
-            u = (math.cos(r), math.sin(r))
-            n = (-u[1], u[0])
-            offs = sorted({round(dot(s.segs[0].start(), n), 4) for s in fam})
-            diffs = sorted(b - a for a, b in zip(offs, offs[1:]) if b - a > 0.02)
-            spacing = diffs[len(diffs) // 2]
-            strips = _boundary_from_strips(fam, u, spacing)
-            boundary = _boundary_from_loops(pts, loops) or _boundary_from_hull(pts) or _boundary_from_sweep(fam, u)
-            if boundary is not None and strips is not None:
-                # A drawn outline that also takes in unhatched ground is the wrong one.
-                extra = _rebuild(boundary).difference(_rebuild(strips).buffer(spacing))
-                if extra.area > 0.03 * _rebuild(strips).area + 4 * spacing * spacing:
-                    boundary = None
-            boundary = boundary or strips
-            if boundary is None:
-                continue
-            base = fam[0].segs[0].start()
-            angle = math.degrees(r) % 180
-            h = Hatch(
-                loops=boundary, solid=False, color=style.color, layer=style.layer,
-                families=[HatchFamily(angle, base, spacing)],
-            )
-            h.line_width = style.width  # type: ignore[attr-defined]
-            found.append((h, fam, boundary[0]))
+    used: set[int] = set()
+    # Exact half-degree bins first; then what is left, with the scatter of short lines
+    # whose rounded coordinates tilt them by up to a degree.
+    def take(parts, style, scattered=False):
+        for part in parts:
+            for fam in _families(part, min_lines):
+                if scattered and len({round(line_angle(s.segs[0].start(), s.segs[0].end()) % 180 * 2) % 360 for s in fam}) < 2:
+                    # Parallel to the half degree: the first pass judged these already.
+                    continue
+                h = _pattern_hatch(fam, style, loops)
+                if h is not None:
+                    found.append((h, fam, h.loops[0]))
+                    used.update(s.id for s in fam)
+
+    for (style, pid), items in by_src.items():
+        for group in _angle_bins(items):
+            # Lines from separate paths: keep areas apart so their spacings do not interleave.
+            take([group] if pid != -1 else _components(group, 5.0), style)
+    for (style, _pid), items in by_src.items():
+        left = [(a, s) for a, s in items if s.id not in used]
+        if len(left) < min_lines:
+            continue
+        angle = {s.id: a for a, s in left}
+        for area in _components([s for _a, s in left], 5.0):
+            if len(area) >= min_lines:
+                take(_angle_chains([(angle[s.id], s) for s in area]), style, scattered=True)
 
     # Cross hatching: two families with the same boundary become one pattern.
     merged: list[tuple[Hatch, list[Shape]]] = []
@@ -561,26 +589,425 @@ def recognize_pattern(d: Drawing, consumed: set[int], min_lines: int = 4) -> Non
         consumed.update(s.id for s in fam)
 
 
+ANGLE_TOL = 1.0
+
+
+def _angle_bins(items: list[tuple[float, Shape]]) -> list[list[Shape]]:
+    out: dict[float, list[Shape]] = defaultdict(list)
+    for a, s in items:
+        out[round(a * 2) / 2 % 180].append(s)
+    return list(out.values())
+
+
+def _angle_chains(items: list[tuple[float, Shape]]) -> list[list[Shape]]:
+    """Lines of one small area whose directions step by less than ANGLE_TOL, 0° next to 180°.
+
+    Short hatch lines with rounded PDF coordinates scatter by about a degree around the
+    pattern angle, so half-degree bins split them.
+    """
+    items = sorted(items, key=lambda x: x[0])
+    chains: list[list[tuple[float, Shape]]] = []
+    for a, s in items:
+        if chains and a - chains[-1][-1][0] <= ANGLE_TOL:
+            chains[-1].append((a, s))
+        else:
+            chains.append([(a, s)])
+    if len(chains) > 1 and chains[0][0][0] + 180 - chains[-1][-1][0] <= ANGLE_TOL:
+        chains[0] = chains.pop() + chains[0]
+    return [[s for _a, s in c] for c in chains]
+
+
 def _same_loop(a: list[Seg], b: list[Seg]) -> bool:
     pa, pb = _loop_polygon(a), _loop_polygon(b)
     ba, bb = bbox(pa), bbox(pb)
     return all(abs(x - y) < 0.2 for x, y in zip(ba, bb))
 
 
+GAP = 0.3  # paper mm: drawn edges that stop this short of meeting still close a region
+COVER = 0.6  # share of a region the fill must cover to take the whole region
+
+
+def _edge_lines(d: Drawing, consumed: set[int]):
+    """Stroked geometry left after hatch recognition, as shapely lines with an index."""
+    from shapely.geometry import LineString
+    from shapely.strtree import STRtree
+
+    lines = []
+    for s in d.shapes:
+        if s.id in consumed or not s.stroke:
+            continue
+        pts: list[Vec] = []
+        for g in s.segs:
+            fl = g.flatten()
+            pts.extend(fl if not pts else fl[1:])
+        if s.closed and pts and math.dist(pts[0], pts[-1]) > 1e-6:
+            pts.append(pts[0])
+        if len(pts) >= 2:
+            ln = LineString(pts)
+            if ln.length > 1e-6:
+                lines.append(ln)
+    return lines, STRtree(lines)
+
+
+def _extend(line, by: float):
+    """Lengthen both open ends so edges that nearly meet cross and close a region."""
+    from shapely.geometry import LineString
+
+    c = list(line.coords)
+    if len(c) < 2 or c[0] == c[-1]:
+        return line
+
+    def push(p, q):
+        dd = math.dist(p, q)
+        if dd < 1e-9:
+            return p
+        return (p[0] + (p[0] - q[0]) / dd * by, p[1] + (p[1] - q[1]) / dd * by)
+
+    c[0] = push(c[0], c[1])
+    c[-1] = push(c[-1], c[-2])
+    return LineString(c)
+
+
+def _faces(seed, lines, tree, slack: float, angles: tuple[float, ...] = ()):
+    from shapely.geometry import box
+    from shapely.ops import polygonize, unary_union
+
+    x0, y0, x1, y1 = seed.bounds
+    m = GAP + 2 * slack + 0.1 * max(x1 - x0, y1 - y0)
+    near = [lines[i] for i in tree.query(box(x0 - m, y0 - m, x1 + m, y1 + m))]
+    if angles:
+        # Stray pieces of the pattern itself (corner stubs left out of the family).
+        inner = seed.buffer(slack)
+        near = [ln for ln in near if not (_parallel(ln, angles) and inner.contains(ln))]
+    if not near:
+        return []
+    noded = unary_union([_extend(ln, GAP) for ln in near])
+    return list(polygonize(noded))
+
+
+def _parallel(ln, angles: tuple[float, ...]) -> bool:
+    c = list(ln.coords)
+    if len(c) != 2:
+        return False
+    a = line_angle(c[0], c[1])
+    return any(angle_diff(a, b) <= 2 * ANGLE_TOL for b in angles)
+
+
+def _snap_region(seed, lines, tree, slack: float, angles: tuple[float, ...] = ()):
+    """The union of drawn regions the fill covers, plus any fill no drawn region explains.
+
+    `slack` is how far the fill's own outline may stray from the true edge (pattern
+    spacing for line hatches); thinner leftovers along a chosen region are dropped.
+    None when the drawn edges do not explain the fill.
+    """
+    from shapely.errors import GEOSException
+    from shapely.validation import make_valid
+
+    try:
+        return _snap(make_valid(seed), lines, tree, slack, angles)
+    except GEOSException:
+        return None
+
+
+def _snap(seed, lines, tree, slack: float, angles: tuple[float, ...]):
+    from shapely.ops import unary_union
+
+    picked = []
+    # Symbols drawn inside the fill (aggregate marks, column crosses) close small regions
+    # of their own; they say nothing about the fill's edge.
+    least = 4 * slack * slack
+    for f in _faces(seed, lines, tree, slack, angles):
+        if f.area <= least or not f.is_valid:
+            continue
+        if f.intersection(seed).area >= COVER * f.area:
+            picked.append(f)
+    if not picked:
+        return None
+    region = unary_union(picked)
+    if region.intersection(seed).area < 0.5 * seed.area:
+        return None
+    r = max(slack, GAP)
+    rest = seed.difference(region)
+    rest = rest.buffer(-r, join_style=2).buffer(r, join_style=2).intersection(seed).difference(region)
+    keep = [p for p in getattr(rest, "geoms", [rest]) if p.area > r * r * 4]
+    if keep:
+        region = unary_union([region, *keep])
+    # Regions that share an edge differ in the last digits; close the hairline between them.
+    return region.buffer(0.005, join_style=2).buffer(-0.005, join_style=2)
+
+
+def fit_regions(d: Drawing, consumed: set[int]) -> None:
+    """One hatch per drawn region: rebuild hatch outlines from the lines that enclose them.
+
+    CAD hatches fill areas bounded by walls, kerbs and other drawn edges. A PDF only keeps
+    the fill (split into pieces for solids, clipped pattern lines otherwise), so the area
+    is looked up again among the closed regions the drawn edges form.
+    """
+    from shapely.ops import unary_union
+
+    lines, tree = _edge_lines(d, consumed)
+    out: list[Hatch] = []
+    solids: dict[tuple, list] = defaultdict(list)
+    dots: dict[tuple, list[Hatch]] = defaultdict(list)
+    for h in d.hatches:
+        if h.solid and getattr(h, "tiny", False):
+            dots[(h.color, h.layer)].append(h)
+            continue
+        if h.solid:
+            area = _rebuild(h.loops)
+            if not area.is_empty:
+                solids[(h.color, h.layer)].append((h, area))
+            else:
+                out.append(h)
+            continue
+        seed = _rebuild(h.loops)
+        if seed.is_empty:
+            out.append(h)
+            continue
+        slack = max(f.spacing for f in h.families) if h.families else GAP
+        seed = _fill_holes(seed, 16 * slack * slack)
+        angles = tuple(f.angle for f in h.families)
+        region = _snap_region(seed, lines, tree, slack, angles) if lines else None
+        out.extend(_split(h, region) if region is not None else [h])
+    for (_color, _layer), items in solids.items():
+        base = items[0][0]
+        for group in _fill_pieces(items, lines, tree):
+            part = unary_union([a.buffer(0.02, join_style=2) for a in group]).buffer(-0.02, join_style=2)
+            for piece in getattr(part, "geoms", [part]):
+                if piece.is_empty:
+                    continue
+                h = Hatch(loops=[], solid=True, color=base.color, layer=base.layer)
+                region = _snap_region(piece, lines, tree, GAP) if lines else None
+                out.extend(_split(h, region if region is not None else piece))
+    for (color, layer), tiny in dots.items():
+        patterns, used = _dot_hatches([lp for h in tiny for lp in h.loops], color, layer, lines, tree)
+        out.extend(patterns)
+        for h in tiny:
+            h.loops = [lp for lp in h.loops if id(lp) not in used]
+            if h.loops:
+                out.append(h)
+    d.hatches = out
+
+
+MIN_DOTS = 12
+
+
+def _dot_hatches(loops: list[list[Seg]], color, layer, lines, tree) -> tuple[list[Hatch], set[int]]:
+    """Dots on a lattice (DOTS) become one pattern per area; returns those and the ids
+    of the dot loops they replace. Dots that do not line up stay small solid fills.
+    """
+    from shapely.geometry import box
+    from shapely.ops import unary_union
+
+    pts = []
+    for lp in loops:
+        poly = _loop_polygon(lp)
+        if len(poly) < 3:
+            continue
+        b = bbox(poly)
+        pts.append(((b[0] + b[2]) / 2, (b[1] + b[3]) / 2, lp))
+    if len(pts) < MIN_DOTS:
+        return [], set()
+    grid: Grid[int] = Grid(2.0)
+    for i, (x, y, _lp) in enumerate(pts):
+        grid.insert((x, y, x, y), i)
+    nn = []
+    for i, (x, y, _lp) in enumerate(pts):
+        ds = [math.dist((x, y), pts[j][:2]) for j in grid.query((x, y, x, y), 2.0) if j != i]
+        ds = [v for v in ds if v > 1e-3]
+        if ds:
+            nn.append(min(ds))
+    if not nn:
+        return [], set()
+    step = median(nn)
+    out: list[Hatch] = []
+    used: set[int] = set()
+    for comp in _point_components(pts, 1.6 * step):
+        fam = _dot_lattice(comp) if len(comp) >= MIN_DOTS else None
+        if fam is None:
+            continue
+        used.update(id(p[2]) for p in comp)
+        hx, hy = -fam.dashes[1] * 0.55, fam.spacing * 0.55
+        seed = unary_union([box(x - hx, y - hy, x + hx, y + hy) for x, y, _ in comp])
+        region = _snap_region(seed, lines, tree, max(hx, hy) * 2) if lines else None
+        h = Hatch(loops=[], solid=False, color=color, layer=layer, families=[fam], name="USER")
+        h.line_width = 0.0  # type: ignore[attr-defined]
+        _name_pattern(h)
+        out.extend(_split(h, region if region is not None else seed))
+    return out, used
+
+
+def _point_components(pts: list, reach: float) -> list[list]:
+    grid: Grid[int] = Grid(reach)
+    for i, (x, y, _lp) in enumerate(pts):
+        grid.insert((x, y, x, y), i)
+    parent = list(range(len(pts)))
+
+    def root(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for i, (x, y, _lp) in enumerate(pts):
+        for j in grid.query((x, y, x, y), reach):
+            if j > i and math.dist((x, y), pts[j][:2]) <= reach:
+                parent[root(j)] = root(i)
+    comps: dict[int, list] = defaultdict(list)
+    for i, p in enumerate(pts):
+        comps[root(i)].append(p)
+    return list(comps.values())
+
+
+def _dot_lattice(comp: list) -> HatchFamily | None:
+    """Horizontal rows of evenly spaced dots, each row shifted by the same amount."""
+    rows: list[list] = []
+    for p in sorted(comp, key=lambda p: p[1]):
+        if rows and abs(p[1] - rows[-1][0][1]) <= 0.05:
+            rows[-1].append(p)
+        else:
+            rows.append([p])
+    rows = [sorted(r, key=lambda p: p[0]) for r in rows if len(r) >= 2]
+    if len(rows) < 3:
+        return None
+    gaps = [b[0] - a[0] for r in rows for a, b in zip(r, r[1:])]
+    period = median(gaps)
+    if period < 0.2 or sum(1 for g in gaps if abs(g - period) <= 0.1 * period) < 0.7 * len(gaps):
+        return None
+    ry = [median(p[1] for p in r) for r in rows]
+    steps = [b - a for a, b in zip(ry, ry[1:])]
+    spacing = median(steps)
+    if spacing < 0.2 or sum(1 for s in steps if abs(s - spacing) <= 0.1 * spacing) < 0.7 * len(steps):
+        return None
+    x0, y0 = rows[0][0][0], ry[0]
+    shifts = []
+    for a, b, ya, yb in zip(rows, rows[1:], ry, ry[1:]):
+        if abs((yb - ya) - spacing) <= 0.1 * spacing:
+            shifts.append((b[0][0] - a[0][0]) % period)
+    shift = median(shifts) if shifts else 0.0
+    # The error of a measured shift adds up row after row; CAD lattices use round fractions.
+    for frac in (0, 1 / 2, 1 / 3, 2 / 3, 1 / 4, 3 / 4, 1):
+        if abs(shift - frac * period) <= 0.05 * period:
+            shift = frac * period % period
+            break
+    on = 0
+    for x, y, _lp in comp:
+        k = round((y - y0) / spacing)
+        e = (x - x0 - k * shift) % period
+        if abs(y - y0 - k * spacing) <= 0.1 * spacing and min(e, period - e) <= 0.1 * period:
+            on += 1
+    # Stipple (sand, concrete) is random; only a true lattice is a DOTS pattern.
+    if on < 0.85 * len(comp):
+        return None
+    return HatchFamily(0.0, (x0, y0), spacing, shift, (0.0, -period))
+
+
+def _fill_holes(area, max_hole: float):
+    """Close gaps a few pattern spacings across (breaks in dashed pattern lines)."""
+    from shapely.geometry import Polygon
+    from shapely.ops import unary_union
+
+    polys = []
+    for p in getattr(area, "geoms", [area]):
+        if not hasattr(p, "exterior"):
+            continue
+        holes = [r for r in p.interiors if Polygon(r).area > max_hole]
+        polys.append(Polygon(p.exterior, holes))
+    return unary_union(polys) if polys else area
+
+
+def _fill_pieces(items, lines, tree) -> list[list]:
+    """Group same-colour fills that are pieces of one area.
+
+    PDF writers cut a filled area into triangles or strips; the cuts are not drawn. Two
+    fills that meet along a drawn line (a column against a wall) stay apart.
+    """
+    from shapely.strtree import STRtree
+
+    areas = [a for _h, a in items]
+    parent = list(range(len(areas)))
+
+    def root(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    at = STRtree(areas)
+    for i, a in enumerate(areas):
+        for j in at.query(a.buffer(0.02)):
+            j = int(j)
+            if j <= i or root(i) == root(j):
+                continue
+            b = areas[j]
+            if a.intersection(b).area > 0.05 * min(a.area, b.area):
+                parent[root(j)] = root(i)
+                continue
+            shared = a.boundary.intersection(b.buffer(0.02))
+            if shared.length < 0.05:
+                continue
+            drawn = [lines[k] for k in tree.query(shared.buffer(0.05))]
+            loose = shared.difference(_buffered(drawn, 0.05)) if drawn else shared
+            if loose.length > 0.5 * shared.length:
+                parent[root(j)] = root(i)
+    groups: dict[int, list] = defaultdict(list)
+    for i, a in enumerate(areas):
+        groups[root(i)].append(a)
+    return list(groups.values())
+
+
+def _buffered(geoms, r: float):
+    from shapely.ops import unary_union
+
+    return unary_union([g.buffer(r) for g in geoms])
+
+
+def _split(h: Hatch, region) -> list[Hatch]:
+    """One HATCH per separate area."""
+    import copy
+
+    res = []
+    for poly in getattr(region, "geoms", [region]):
+        if poly.is_empty or not hasattr(poly, "exterior"):
+            continue
+        loops = _loops_from_area(poly.simplify(0.01))
+        if not loops:
+            continue
+        n = copy.copy(h)
+        n.loops = loops
+        n.families = list(h.families)
+        res.append(n)
+    return res
+
+
 ANSI_SPACING = 3.175
+DOTS_SPACING = 1.5875
 
 
 def _name_pattern(h: Hatch) -> None:
-    """Name the pattern after the AutoCAD predefined one it reproduces, when it does."""
+    """Name the pattern after the AutoCAD predefined one it reproduces, when it does.
+
+    The HATCH keeps its exact pattern lines either way; the name, scale and angle let CAD
+    users edit it as the standard pattern (ANSI31 at 20, rotated 90°, ...).
+    """
     fams = h.families
-    if len(fams) == 1:
-        h.name = "ANSI31" if angle_diff(fams[0].angle, 45) < 0.5 or angle_diff(fams[0].angle, 135) < 0.5 else "USER"
-    elif len(fams) == 2 and abs(fams[0].spacing - fams[1].spacing) < 0.02 and abs(angle_diff(fams[0].angle, fams[1].angle) - 90) < 0.5:
-        h.name = "ANSI37" if any(angle_diff(f.angle, 45) < 0.5 for f in fams) else "USER"
-    else:
-        h.name = "USER"
-    if h.name.startswith("ANSI"):
-        h.pattern_scale = round(fams[0].spacing / ANSI_SPACING, 4)
+    h.name = "USER"
+    if len(fams) == 1 and not fams[0].dashes:
+        h.name, h.pattern_scale = "ANSI31", fams[0].spacing / ANSI_SPACING
+        h.pattern_angle = (fams[0].angle - 45) % 360
+    elif (
+        len(fams) == 2 and not fams[0].dashes and not fams[1].dashes
+        and abs(fams[0].spacing - fams[1].spacing) < 0.02
+        and abs(angle_diff(fams[0].angle, fams[1].angle) - 90) < 0.5
+    ):
+        h.name, h.pattern_scale = "ANSI37", fams[0].spacing / ANSI_SPACING
+        h.pattern_angle = (min(f.angle for f in fams) - 45) % 90
+    elif len(fams) == 1 and len(fams[0].dashes) == 2 and abs(fams[0].dashes[0]) < 1e-6:
+        period = -fams[0].dashes[1]
+        if abs(period - fams[0].spacing) <= 0.1 * fams[0].spacing:
+            h.name, h.pattern_scale = "DOTS", fams[0].spacing / DOTS_SPACING
+            h.pattern_angle = fams[0].angle % 360
+    h.pattern_scale = round(h.pattern_scale, 4)
 
 
 __all__ = ["fills_under_content", "recognize_dashed", "recognize_pattern", "recognize_solid", "Arc"]

@@ -11,6 +11,7 @@ from pdf2cad import measure
 from pdf2cad.cli import main
 from pdf2cad.convert import Options, convert_bytes, _separate_maps, _view_title
 from pdf2cad.discipline import classify_strings, policy_for
+from pdf2cad.layers import roles_in
 from pdf2cad.model import Drawing, Line, Shape, Style
 from pdf2cad.pagecheck import classify_page
 from pdf2cad.views import segment
@@ -55,7 +56,7 @@ def _gap(doc):
     xs = sorted({
         round(e.dxf.start.x, 3) for e in doc.modelspace().query("LINE")
         if abs(e.dxf.start.x - e.dxf.end.x) < 1e-6 and abs(e.dxf.start.y - e.dxf.end.y) > 2000
-        and e.dxf.layer not in ("PDF_视图", "PDF_来源")
+        and roles_in(doc).get(e.dxf.layer) not in ("views", "source")
     })
     return xs
 
@@ -246,7 +247,8 @@ def test_provenance_block_is_in_the_dxf():
     out = _reload(result)
     texts = [t.dxf.text for t in out.modelspace().query("TEXT")]
     assert any("PDF-derived, not original CAD" in t for t in texts)
-    frames = [e for e in out.modelspace().query("LWPOLYLINE") if e.dxf.layer == "PDF_视图"]
+    roles = roles_in(out)
+    frames = [e for e in out.modelspace().query("LWPOLYLINE") if roles.get(e.dxf.layer) == "views"]
     assert frames
     tags = list(frames[0].get_xdata("PDF2CAD"))
     assert any(t.value == "建筑" for t in tags)

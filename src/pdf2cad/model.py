@@ -240,6 +240,8 @@ class Leader:
     arrow_size: float
     layer: str | None
     color: Color | None
+    # Kept as a field so scale/map replace() preserves the annotation TEXT.
+    text_item: TextItem | None = None
 
 
 @dataclass
@@ -260,6 +262,7 @@ class Hatch:
     families: list[HatchFamily] = field(default_factory=list)
     name: str = "SOLID"
     pattern_scale: float = 1.0
+    pattern_angle: float = 0.0  # rotation of a named pattern from its standard definition
 
 
 @dataclass
@@ -310,6 +313,7 @@ class Drawing:
     page_meta: dict = field(default_factory=dict)
     sheet_meta: dict = field(default_factory=dict)
     view_meta: list[dict] = field(default_factory=list)
+    title_blocks: list[tuple[float, float, float, float]] = field(default_factory=list)
 
 
 def translate_rotate(offset: Vec, deg: float) -> Transform:

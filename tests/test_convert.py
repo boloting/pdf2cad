@@ -10,6 +10,7 @@ from drawings import (
 )
 from pdf2cad.model import LinearDim
 from pdf2cad.writer import infer_dimtad
+from pdf2cad.layers import roles_in
 from pdf2cad.convert import Options, convert_bytes
 from pdf2cad.extract import bezier_to_arc
 from pdf2cad.dims import parse_value
@@ -107,7 +108,8 @@ def test_outlined_digits_chain_and_fit_to_page_scale():
     doc = reload(r)
     msp = doc.modelspace()
     # glyph strokes, ticks and the two row lines are all absorbed into the dimensions
-    assert len([e for e in msp.query("LWPOLYLINE") if e.dxf.layer != "PDF_视图"]) == 0
+    roles = roles_in(doc)
+    assert len([e for e in msp.query("LWPOLYLINE") if roles.get(e.dxf.layer) != "views"]) == 0
     assert len(msp.query("HATCH")) == 0
     measures = sorted(round(d.get_measurement()) for d in msp.query("DIMENSION"))
     assert measures == sorted(int(v) for v in hx + vy)
@@ -200,12 +202,12 @@ def test_exploded_axes_and_bubbles():
     assert sorted(b.label for b in r.drawing.axis_bubbles) == sorted(labels)
     doc = reload(r)
     msp = doc.modelspace()
-    axes = [e for e in msp.query("LINE") if e.dxf.layer == "PDF_轴线" and e.dxf.linetype != "BYLAYER"]
+    axes = [e for e in msp.query("LINE") if roles_in(doc).get(e.dxf.layer) == "axis" and e.dxf.linetype != "BYLAYER"]
     assert len(axes) == 6
     assert all(e.dxf.start.distance(e.dxf.end) > 90 * 100 for e in axes)
     assert not [e for e in msp.query("LINE") if e.dxf.start.distance(e.dxf.end) < 700]
     tags = {}
-    for ins in msp.query("INSERT[layer=='PDF_轴号']"):
+    for ins in (i for i in msp.query("INSERT") if roles_in(doc).get(i.dxf.layer) == "bubble"):
         tags.update({a.dxf.tag: a.dxf.text for a in ins.attribs})
     assert tags.get("分子") == "1" and tags.get("分母") == "2"
 
@@ -219,6 +221,11 @@ def test_dimension_values_from_crowded_text():
     assert ("200", 3, 6) in _value_options("600200", 199.0)
     assert _value_options("FM甲1022", 300.0) == []
     assert _value_options("2700", None) == [("2700", 0, 4)]
+    # Material / rebar callouts must not become linear dimensions.
+    assert _value_options("水泥钉@300", 300.0) == []
+    assert _value_options("3X40", 40.0) == []
+    assert _value_options("Φ4@200", 200.0) == []
+    assert _value_options("20厚砂浆", 20.0) == []
 
 
 def test_ocr_cleanup_rules():
@@ -229,6 +236,39 @@ def test_ocr_cleanup_rules():
     assert clean("1.2OOM标高") == "1.200M标高"
     assert clean("[ICH=3500") == "CH=3500"
     assert clean("十冏十") == ""
+    assert clean("08钢筋2根,L=150") == "Φ8钢筋2根,L=150"
+    assert clean("050X3不锈钢管") == "Φ50X3不锈钢管"
+    assert clean("020不锈钢管@750") == "Φ20不锈钢管@750"
+    assert clean("075不锈钢扶手") == "Φ75不锈钢扶手"
+    assert clean("06铁脚180长") == "Φ6铁脚180长"
+    assert clean("08 钢筋2根,L=150") == "Φ8钢筋2根,L=150"
+    assert clean("p50X3不锈钢管") == "Φ50X3不锈钢管"
+    assert clean("(1000~1200)中-中") == "(1000~1200)中-中"
+    assert clean("水泥钉＠300") == "水泥钉@300"
+    assert clean("见留图尺寸") == "见图尺寸"
+    assert clean("见留洞图尺寸") == "见图尺寸"
+    # Flat bar "-50x10" and real zeros stay put.
+    assert clean("-50x10厚不锈钢") == "-50x10厚不锈钢"
+    assert clean("C20细石混凝土") == "C20细石混凝土"
+
+
+def test_merge_callouts_keeps_complete_reading():
+    from pdf2cad.ocrtext import Found, _merge_callouts
+
+    def shapes(ids):
+        return [type("S", (), {"id": i})() for i in ids]
+
+    full = Found("室外台阶详图", 0.95, shapes(range(12)), False, 0, 0, 30, 4)
+    part = Found("室外台阶详", 0.97, shapes(range(10)), False, 0, 0, 25, 4)
+    assert [f.text for f in _merge_callouts([full], [part])] == ["室外台阶详图"]
+
+    num = Found("3X40", 0.9, shapes(range(4)), False, 0, 0, 8, 4)
+    cn = Found("扁铁铁箍", 0.9, shapes(range(4, 12)), False, 10, 0, 26, 4)
+    line = Found("3X40 扁铁铁箍", 0.95, shapes(range(12)), False, 0, 0, 26, 4)
+    assert [f.text for f in _merge_callouts([num, cn], [line])] == ["3X40 扁铁铁箍"]
+
+    noise = Found("姓", 0.99, shapes([50, 51]), False, 40, 0, 44, 4)
+    assert _merge_callouts([], [noise]) == []
 
 
 def test_fit_to_page_rectified_to_labeled_scale():
@@ -354,7 +394,10 @@ def test_hatches_drawn_under_geometry_when_pdf_fills_are_background():
 def test_plan_layers_without_ocg(plan):
     rep = plan.report
     assert not rep.pdf_layers
-    assert {"PDF_标注", "PDF_文字", "PDF_填充"} <= set(rep.layers)
+    assert {"建-标注", "建-填充"} <= set(rep.layers)
+    assert {"dim", "hatch"} <= set(rep.layer_roles.values())
+    assert all(rep.layer_roles.get(n) for n in rep.layers if n not in ("0", "Defpoints"))
+    assert {"cut", "visible", "thin"} <= set(rep.layer_roles.values())
     assert any("图层" in w for w in rep.warnings)
 
 

@@ -21,6 +21,7 @@ from .discipline import (
 )
 from .extract import extract_page
 from .geom import dot, line_angle
+from .layers import INTERNAL, LayerPlan
 from .model import COMMON_SCALES, Bezier, Drawing, Line, Shape, Style
 from .pagecheck import classify_page
 from .views import View, segment
@@ -41,6 +42,10 @@ class Options:
     # has almost no real text and the OCR extra is installed).
     ocr: bool | str = "auto"
     progress: Callable[[float], None] | None = None
+    # "standard" = 专业-角色 layers (建-剖切线, 电-线路 …); "legacy" = v1.5 PDF_<colour>_<width>.
+    layer_profile: str = "standard"
+    # Default layer name -> {name, color, plot}; see layers.load_overrides.
+    layer_map: dict | None = None
 
 
 @dataclass
@@ -64,6 +69,8 @@ class Report:
     conversion_loss: list[str] = field(default_factory=list)
     sheet: dict = field(default_factory=dict)
     views: list[dict] = field(default_factory=list)
+    # Output layer -> role (cut, visible, door, elevation …) for the standard profile.
+    layer_roles: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -114,7 +121,12 @@ def dedupe_lines(d: Drawing, consumed: set[int]) -> int:
 
 
 def strips_to_lines(d: Drawing, consumed: set[int]) -> int:
-    """Turn long thin filled rectangles (heavy lines exported as outlines) back into lines."""
+    """Turn long thin filled rectangles (heavy lines exported as outlines) back into lines.
+
+    Short bars (index-symbol rules, section marks) only count when they are not a fill
+    between two drawn lines, such as a thin solid-filled partition.
+    """
+    edges = None
     n = 0
     for s in d.shapes:
         if s.id in consumed or s.fill is None or not s.closed:
@@ -135,10 +147,18 @@ def strips_to_lines(d: Drawing, consumed: set[int]) -> int:
             continue
         k = 0 if sides[0] < sides[1] else 1
         w, length = sides[k], sides[k + 1]
-        if w <= 0 or w > 0.8 or length < 3.0 or length / w < 12:
+        if w <= 0 or w > 0.8:
             continue
         a = ((pts[k][0] + pts[k + 1][0]) / 2, (pts[k][1] + pts[k + 1][1]) / 2)
         b = ((pts[k + 2][0] + pts[(k + 3) % 4][0]) / 2, (pts[k + 2][1] + pts[(k + 3) % 4][1]) / 2)
+        if length < 3.0 or length / w < 12:
+            if w > 0.5 or length < 1.0 or length / w < 5:
+                continue
+            if edges is None:
+                edges = _stroke_index(d, consumed)
+            longs = [(pts[(k + 1) % 4], pts[(k + 2) % 4]), (pts[(k + 3) % 4], pts[k])]
+            if all(_on_edges(p, q, *edges) for p, q in longs):
+                continue
         s.segs = [Line(a, b)]
         s.closed = False
         s.style = Style(s.style.layer, s.fill, round(w, 2), s.style.dashes)
@@ -146,6 +166,33 @@ def strips_to_lines(d: Drawing, consumed: set[int]) -> int:
         s.stroke = True
         n += 1
     return n
+
+
+def _stroke_index(d: Drawing, consumed: set[int]):
+    from shapely.geometry import LineString
+    from shapely.strtree import STRtree
+
+    lines = []
+    for s in d.shapes:
+        if s.id in consumed or not s.stroke:
+            continue
+        for g in s.segs:
+            fl = g.flatten()
+            if len(fl) >= 2:
+                lines.append(LineString(fl))
+    return lines, STRtree(lines)
+
+
+def _on_edges(p, q, lines, tree, tol: float = 0.05) -> bool:
+    """Most of segment p-q runs along drawn strokes."""
+    from shapely.geometry import LineString
+    from shapely.ops import unary_union
+
+    seg = LineString([p, q])
+    near = [lines[i].buffer(tol) for i in tree.query(seg.buffer(tol))]
+    if not near:
+        return False
+    return seg.difference(unary_union(near)).length <= 0.2 * seg.length
 
 
 def detect_scale(d: Drawing) -> float | None:
@@ -204,7 +251,7 @@ def convert_page(doc: pymupdf.Document, opts: Options) -> Result:
     axis_counts = axes.recognize(d, consumed, used_texts, eng)
     if want_ocr:
         if ocrtext.available():
-            ocr_counts = ocrtext.recognize(d, consumed, opts.progress)
+            ocr_counts = ocrtext.recognize(d, consumed, opts.progress, page=page)
             if opts.dimensions and ocr_counts["text"]:
                 # OCR labels on overall chains beat a wrong stroke-glyph scale (e.g. every
                 # short module misread as the same digits → 1:25 instead of 1:150).
@@ -226,6 +273,7 @@ def convert_page(doc: pymupdf.Document, opts: Options) -> Result:
     if opts.hatches:
         hatch.recognize_solid(d, consumed)
         hatch.recognize_pattern(d, consumed, opts.min_hatch_lines)
+        hatch.fit_regions(d, consumed)
         if d.hatches and getattr(d, "fills_under_content", False):
             warnings.append(
                 "原图填充画在墙线、文字下面（内容可见），已把填充放到显示底层，避免盖住图纸。"
@@ -333,7 +381,12 @@ def convert_page(doc: pymupdf.Document, opts: Options) -> Result:
         )
     if dashed:
         warnings.append(f"把 {dashed} 条被拆成一段段短划的点划线、虚线合并成了整条线，并配上对应线型。")
-    if not d.has_pdf_layers:
+    if not d.has_pdf_layers and opts.layer_profile == "standard":
+        warnings.append(
+            "PDF 没有图层信息，已按“专业-角色”分层：图线按本视图线宽的粗细档分为剖切线、看线、细线等"
+            "（机电图分为线路和底图，结构图有配筋标注时粗线为钢筋），文字按内容分为标高、门窗编号、房名、说明等。"
+        )
+    elif not d.has_pdf_layers:
         warnings.append("PDF 没有图层信息，已按颜色和线宽分层，标注、文字、填充各自单独成层。")
     if dup:
         warnings.append(f"去掉了 {dup} 条完全重叠的重复线。")
@@ -356,8 +409,13 @@ def convert_page(doc: pymupdf.Document, opts: Options) -> Result:
     d.page_meta = checked.to_dict()
     d.sheet_meta = {**sheet_cls.to_dict(), "policy": pol.name}
     d.view_meta = [v.to_dict() for v in view_list]
+    d.title_blocks = list(regions.title_blocks)
 
-    w = Writer(d, scale, layer_by_type=not d.has_pdf_layers)
+    plan = None
+    if opts.layer_profile == "standard":
+        plan = LayerPlan(d, consumed, opts.layer_map)
+        warnings = [_shown_layers(w, plan) for w in warnings]
+    w = Writer(d, scale, layer_by_type=not d.has_pdf_layers, plan=plan)
     dxf = w.write(consumed, used_texts)
 
     entities = Counter(e.dxftype() for e in dxf.modelspace())
@@ -384,8 +442,17 @@ def convert_page(doc: pymupdf.Document, opts: Options) -> Result:
         block_names=[b.name for b in d.blocks], warnings=warnings, dimension_check=check,
         page_check=d.page_meta, provenance=d.provenance, conversion_loss=list(d.conversion_loss),
         sheet=d.sheet_meta, views=list(d.view_meta),
+        layer_roles={l.dxf.name: plan.used[l.dxf.name] for l in dxf.layers if plan and l.dxf.name in plan.used},
     )
     return Result(dxf, report, d)
+
+
+def _shown_layers(msg: str, plan: LayerPlan) -> str:
+    """Messages name the converter's internal layers; show the names written to the DXF."""
+    for internal, role in INTERNAL.items():
+        if f"“{internal}”" in msg:
+            msg = msg.replace(f"“{internal}”", f"“{plan.name(role)}”")
+    return msg
 
 
 def _conflict_warning(conflicts: list[dict]) -> str:

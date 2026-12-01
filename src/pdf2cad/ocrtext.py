@@ -29,6 +29,8 @@ MIN_SCORE = 0.6
 REVIEW_SCORE = 0.85
 CJK = re.compile(r"[\u3400-\u9fff]")
 MEANINGFUL = re.compile(r"[0-9A-Za-z\u3400-\u9fff]")
+# Material / spacing notes: keep these on the callout path, not as dimension digits.
+CALLOUT_MARK = re.compile(r"[@＠ØΦφ⌀]|[×xX*]")
 SYMBOLS = set("十一二丨|+-—_=口〇○()[]{}<>/\\.·、，,:：;；'\"`~^*#×xX冏囧。．")
 EDGE_JUNK = "[]|丨+十。．冏囧"
 # Misreadings that recur with CAD lettering, and the reading meant in a building drawing.
@@ -40,7 +42,16 @@ CORRECTIONS = [
     (re.compile(r"[再而币西](?=水管|水斗|水口)"), "雨"),
     (re.compile(r"羊见"), "详见"),
     (re.compile(r"留润"), "留洞"),
+    (re.compile(r"见留洞?图"), "见图"),
     (re.compile(r"(?<=[\u4e00-\u9fff])问"), "间"),
+    # Spacing mark and diameter: OCR often swaps these for lookalikes.
+    (re.compile(r"[＠©Ⓡ®]"), "@"),
+    # Φ/Ø drawn as a stroked circle is read as a leading "0", "p" or "中":
+    # 08钢筋, 08 钢筋, 050X3钢管, p50X3不锈钢管, 06铁脚180长.
+    (re.compile(
+        r"(?<![0-9A-Za-z.ØΦφ⌀])[0pP中]\s?(\d{1,3}(?:\.\d)?)\s?"
+        r"(?=(?:[Xx×*]\d)|钢筋|不锈钢|钢管|圆钢|螺纹|箍筋|盘圆|铁脚|扁铁|镀锌|钢板|套管)"
+    ), r"Φ\1"),
     (re.compile(r"(?<=[\d.])[OoQ]+(?=[^A-Za-z]|[Mm](?![a-z])|$)"), lambda m: "0" * len(m.group(0))),
     (re.compile(r"^[Il|](?=CH=)"), ""),
 ]
@@ -565,17 +576,149 @@ def _vote(found: list[Found]) -> None:
                 f.score = max(f.score, min(1.0, share + 0.1 * (len(fs) - 1)))
 
 
-def recognize(d: Drawing, consumed: set[int], progress: Callable[[float], None] | None = None) -> dict:
-    """Replace outlined/stroked lettering with TEXT items. Returns counts for the report."""
+def _is_callout(text: str) -> bool:
+    """True for material notes / leaders; false for bare dimension digits and axis tags."""
+    if CJK.search(text):
+        return True
+    if CALLOUT_MARK.search(text) and MEANINGFUL.search(text):
+        return True
+    return False
+
+
+def _view_boxes(d: Drawing) -> list[tuple[float, float, float, float]]:
+    """Crop OCR to drawing views so a callout line is not split across the sheet."""
+    try:
+        from .views import segment
+        views = segment(d).views
+        if views:
+            return [v.bbox for v in views]
+    except Exception:
+        pass
+    return []
+
+
+def _callout_pass(d: Drawing, cands: list[Shape], eng,
+                  progress: Callable[[float], None] | None, p0: float, p1: float) -> list[Found]:
+    """Read Chinese / symbol callouts from glyph-only tiles cropped to each view.
+
+    Renders only stroke-glyph candidates (no walls or hatch), so the detector sees
+    lettering. Pure digit labels are ignored here and left to the glyph digit path.
+    """
+    frame = _Frame(cands, False, d.shapes, eng)
+    boxes = _view_boxes(d)
+    if not boxes:
+        bs = frame.boxes.values()
+        if not bs:
+            return []
+        boxes = [(min(b[0] for b in bs), min(b[1] for b in bs),
+                  max(b[2] for b in bs), max(b[3] for b in bs))]
+    claimed: set[int] = set()
+    found: list[Found] = []
+    span = TILE / PX
+    step = span - OVERLAP
+    # (tile, view_extent) so edge-cut checks know the view bounds.
+    tiles: list[tuple[tuple[float, float, float, float], tuple[float, float, float, float]]] = []
+    for vx0, vy0, vx1, vy1 in boxes:
+        pad = 4.0
+        extent = (vx0 - pad, vy0 - pad, vx1 + pad, vy1 + pad)
+        x0, y0, x1, y1 = extent
+        for y in _frange(y0, y1, step):
+            for x in _frange(x0, x1, step):
+                tiles.append(((x, y, min(x + span, x1), min(y + span, y1)), extent))
+    cut: list[tuple] = []
+    for ti, ((tx0, ty0, tx1, ty1), (X0, Y0, X1, Y1)) in enumerate(tiles):
+        if progress:
+            progress(p0 + (p1 - p0) * ti / max(1, len(tiles)))
+        # Own claimed only: digit-path claims must not hide glyphs inside a callout line.
+        for text, score, (bx0, by0, bx1, by1) in _read(eng, frame, (tx0, ty0, tx1, ty1), claimed):
+            text = clean(text)
+            if not _is_callout(text) or not _plausible(text, score):
+                continue
+            m = 1.0
+            if ((bx0 < tx0 + m and tx0 > X0) or (by0 < ty0 + m and ty0 > Y0)
+                    or (bx1 > tx1 - m and tx1 < X1) or (by1 > ty1 - m and ty1 < Y1)):
+                cut.append((bx0, by0, bx1, by1))
+                continue
+            if (by1 - by0) > 1.5 * (bx1 - bx0) and len(text) > 1:
+                continue  # vertical column; glyph sideways/vertical pass handles it
+            _accept(found, frame, text, score, (bx0, by0, bx1, by1), claimed, split=True)
+    for bx0, by0, bx1, by1 in _merge_boxes(cut):
+        region = (bx0 - 3, by0 - 1.5, bx1 + 3, by1 + 1.5)
+        for text, score, box in _read(eng, frame, region, claimed):
+            text = clean(text)
+            if not _is_callout(text) or not _plausible(text, score):
+                continue
+            if (box[3] - box[1]) > 1.5 * (box[2] - box[0]) and len(text) > 1:
+                continue
+            _accept(found, frame, text, score, box, claimed, split=True)
+    return found
+
+
+CALLOUT_MIN_SCORE = 0.85
+
+
+def _merge_callouts(glyph: list[Found], callouts: list[Found]) -> list[Found]:
+    """Pick, per group of shared strokes, whichever reading is more complete.
+
+    A callout replaces the glyph readings it overlaps only when it covers their
+    strokes and has at least as many Chinese characters; otherwise the glyph
+    readings stay. Callouts over strokes nobody read must look like real text.
+    """
+    def cjk(f: Found) -> int:
+        return len(CJK.findall(f.text))
+
+    def ids_of(f: Found) -> set[int]:
+        return {s.id for s in f.shapes}
+
+    owner: dict[int, int] = {}
+    for gi, g in enumerate(glyph):
+        for sid in ids_of(g):
+            owner[sid] = gi
+    dropped: set[int] = set()
+    taken: set[int] = set()
+    extra: list[Found] = []
+    for c in sorted(callouts, key=lambda f: (cjk(f), len(f.shapes), f.score), reverse=True):
+        cids = ids_of(c)
+        if not cids or cids & taken or c.score < CALLOUT_MIN_SCORE:
+            continue
+        rivals = {owner[s] for s in cids if s in owner} - dropped
+        if not rivals:
+            # New text: at least two Chinese characters, or a marked note like Φ8@200.
+            if cjk(c) >= 2 or (CALLOUT_MARK.search(c.text) and len(c.text) >= 3 and c.score >= 0.9):
+                extra.append(c)
+                taken |= cids
+            continue
+        rival_ids = set().union(*(ids_of(glyph[i]) for i in rivals))
+        contained = all(len(ids_of(glyph[i]) & cids) >= 0.8 * len(ids_of(glyph[i])) for i in rivals)
+        more_complete = (cjk(c) >= sum(cjk(glyph[i]) for i in rivals)
+                         and len(c.text.replace(" ", "")) >= sum(len(glyph[i].text.replace(" ", "")) for i in rivals))
+        if contained and more_complete and len(cids) >= 0.9 * len(rival_ids) and len(rivals) + cjk(c) > 1:
+            dropped |= rivals
+            extra.append(c)
+            taken |= cids | rival_ids
+    return [g for i, g in enumerate(glyph) if i not in dropped] + extra
+
+
+def recognize(d: Drawing, consumed: set[int], progress: Callable[[float], None] | None = None,
+              page=None) -> dict:
+    """Replace outlined/stroked lettering with TEXT items. Returns counts for the report.
+
+    Digit / axis labels stay on the stroke-glyph path. Chinese and symbol callouts
+    are read again from glyph-only view crops and win when they cover the same strokes
+    more completely. `page` is kept for call compatibility; view crops replaced it.
+    """
+    _ = page
     cands = _candidates(d, consumed)
     if not cands:
         return {"text": 0, "review": 0}
     eng = _get_engine()
     claimed: set[int] = set()
     hframe = _Frame(cands, False, d.shapes, eng)
-    found, upright = _horizontal_pass(eng, hframe, claimed, progress, 0.0, 0.85)
+    found, upright = _horizontal_pass(eng, hframe, claimed, progress, 0.0, 0.55)
     found = _sideways_pieces(hframe, found, upright, claimed)
-    found += _vertical_pass(eng, _Frame(cands, True, d.shapes, eng), upright, claimed, progress, 0.85, 1.0)
+    found += _vertical_pass(
+        eng, _Frame(cands, True, d.shapes, eng), upright, claimed, progress, 0.55, 0.75,
+    )
     if found:
         # Door swings and similar loops read as "0"/"O" stand out by their size.
         mh = median(f.y1 - f.y0 for f in found)
@@ -588,6 +731,8 @@ def recognize(d: Drawing, consumed: set[int], progress: Callable[[float], None] 
         found = keep
     sideways = {s.id for f in found if f.vertical for s in f.shapes}
     found += _leftover_pass(eng, hframe, found, claimed, sideways)
+    callouts = _callout_pass(d, cands, eng, progress, 0.75, 1.0)
+    found = _merge_callouts(found, callouts)
     _vote(found)
     next_id = max((t.id for t in d.texts), default=-1) + 1
     review = 0

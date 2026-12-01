@@ -13,11 +13,12 @@ from ezdxf.lldxf.const import VALID_DXF_LINEWEIGHTS
 from ezdxf.math import Bezier4P, Vec3, bezier_to_bspline
 
 from .dims import parse_value
+from .layers import DIM_REVIEW as DIM_REVIEW_LAYER
+from .layers import ROLE_TAG, SOURCE, VIEWS, LayerPlan
+from .layers import TEXT_REVIEW as REVIEW_LAYER
 from .model import Arc, Bezier, Color, Drawing, Hatch, Line, Shape, Style
 
 TEXT_STYLE = "PDF_TEXT"
-REVIEW_LAYER = "PDF_文字_待核对"
-DIM_REVIEW_LAYER = "PDF_标注_待核对"
 _CJK = re.compile(r"[\u3000-\u9fff\uff00-\uffef]")
 DIM_STYLE = "PDF"
 
@@ -127,10 +128,11 @@ def _dxf_symbols(s: str) -> str:
 
 
 class Writer:
-    def __init__(self, drawing: Drawing, scale: float, layer_by_type: bool) -> None:
+    def __init__(self, drawing: Drawing, scale: float, layer_by_type: bool, plan: LayerPlan | None = None) -> None:
         self.d = drawing
         self.s = scale
         self.layer_by_type = layer_by_type
+        self.plan = plan
         self.doc: DXFDocument = ezdxf.new("R2018", setup=True, units=ezdxf.units.MM)
         self.msp = self.doc.modelspace()
         self.linetypes: dict[tuple[float, ...], str] = {}
@@ -146,8 +148,11 @@ class Writer:
         """A paper length (text height, arrow size) in model units."""
         return round(v * self.s, 4)
 
-    def layer_name(self, layer: str | None, kind: str, style: Style | None = None) -> str:
-        if layer:
+    def layer_name(self, layer: str | None, kind: str, style: Style | None = None, at=None,
+                   text=None, frame: bool = False) -> str:
+        if self.plan is not None:
+            name = self.plan.layer_for(layer, kind, style, at, text, frame)
+        elif layer:
             name = layer
         elif kind == "geometry" or not self.layer_by_type:
             st = style
@@ -156,11 +161,15 @@ class Writer:
             name = {"dim": "PDF_标注", "text": "PDF_文字", "hatch": "PDF_填充"}.get(kind, "PDF_其他")
         return _BAD_NAME.sub("_", name).strip() or "0"
 
-    def attribs(self, layer: str | None, kind: str, color: Color | None, style: Style | None = None) -> dict:
-        name = self.layer_name(layer, kind, style)
+    def entity_color(self, color: Color | None, layer: str) -> dict:
+        return self.plan.entity_color(color, layer) if self.plan is not None else color_attribs(color)
+
+    def attribs(self, layer: str | None, kind: str, color: Color | None, style: Style | None = None,
+                at=None, text=None, frame: bool = False) -> dict:
+        name = self.layer_name(layer, kind, style, at, text, frame)
         self._layer_usage[name][color_key(color)] += 1
         a: dict = {"layer": name}
-        a.update(color_attribs(color))
+        a.update(self.entity_color(color, name))
         if style is not None:
             a["lineweight"] = lineweight(style.width)
             if style.dashes:
@@ -187,7 +196,16 @@ class Writer:
     def shape(self, target, s: Shape) -> None:
         if not s.stroke:
             return
-        a = self.attribs(s.style.layer, "geometry", s.style.color, s.style)
+        if self.plan is not None and target is not self.msp:
+            # Block contents on layer 0 take the layer of each INSERT, as CAD blocks do.
+            a = {"layer": "0", **color_attribs(s.style.color), "lineweight": lineweight(s.style.width)}
+            if s.style.dashes:
+                a["linetype"] = self.linetype(s.style.dashes)
+        else:
+            b = s.bbox()
+            a = self.attribs(s.style.layer, "geometry", s.style.color, s.style,
+                             at=((b[0] + b[2]) / 2, (b[1] + b[3]) / 2),
+                             frame=self.plan is not None and s.id in self.plan.frames)
         runs: list[list] = []
         for g in s.segs:
             is_b = isinstance(g, Bezier)
@@ -241,7 +259,7 @@ class Writer:
     # -- text -----------------------------------------------------------------------
     def text(self, target, t, layer_kind: str = "text"):
         layer = REVIEW_LAYER if getattr(t, "review", False) else t.layer
-        a = self.attribs(layer, layer_kind, t.color)
+        a = self.attribs(layer, layer_kind, t.color, at=t.center, text=t if layer_kind == "text" else None)
         a.update(style=TEXT_STYLE, insert=self.X(t.insert), rotation=t.rotation)
         if t.font == "ocr" and t.width > 0 and t.text:
             # Width of the lettering in the PDF over its natural width in the CAD font
@@ -249,7 +267,8 @@ class Writer:
             natural = t.height * sum(_advance(ch) for ch in t.text)
             a["width"] = round(min(2.0, max(0.4, t.width / natural)), 3)
         self.counts["TEXT"] += 1
-        return target.add_text(t.text, height=t.height * self.s, dxfattribs=a)
+        # SHX (simplex + gbcbig) has no Unicode Ø/Φ; %%c is the CAD diameter mark.
+        return target.add_text(_dxf_symbols(t.text), height=t.height * self.s, dxfattribs=a)
 
     # -- dimensions -----------------------------------------------------------------
     def setup_dimstyle(self) -> None:
@@ -265,7 +284,12 @@ class Writer:
         self.snap_asz = _snapper([x.arrow_size for x in (*d.linear_dims, *d.radial_dims, *d.leaders)])
         self.snap_exe = _snapper([x.exe for x in d.linear_dims])
         self.snap_dle = _snapper([getattr(x, "dle", 0) for x in d.linear_dims])
-        acis = Counter(color_attribs(x.color).get("color", 0) for x in (*d.linear_dims, *d.radial_dims, *d.leaders))
+        acis = Counter(
+            self.entity_color(x.color, self.layer_name(
+                DIM_REVIEW_LAYER if getattr(x, "review", False) else x.layer, "dim", at=x.text_pos,
+            )).get("color", 0)
+            for x in (*d.linear_dims, *d.radial_dims, *d.leaders)
+        )
         self.dim_aci = acis.most_common(1)[0][0] if acis else 0
         # Match new AutoCAD DIMs to how this PDF places numbers (on the line vs above it).
         self.dimtad = infer_dimtad(d.linear_dims)
@@ -408,7 +432,7 @@ class Writer:
     def linear_dims(self) -> None:
         for dim in self.d.linear_dims:
             layer = DIM_REVIEW_LAYER if dim.review else dim.layer
-            a = self.attribs(layer, "dim", dim.color)
+            a = self.attribs(layer, "dim", dim.color, at=dim.text_pos)
             text, ov = self.dim_text(dim.text, dim.measured * self.s)
             ov.update(self.dim_colors(a))
             if not getattr(dim, "ext1", True):
@@ -437,7 +461,7 @@ class Writer:
 
     def radial_dims(self) -> None:
         for dim in self.d.radial_dims:
-            a = self.attribs(dim.layer, "dim", dim.color)
+            a = self.attribs(dim.layer, "dim", dim.color, at=dim.text_pos)
             measured = dim.radius * self.s * (2 if dim.kind == "diameter" else 1)
             text, ov = self.dim_text(dim.text, measured)
             # CAD prefixes a live radial measurement with Ø or R itself.
@@ -457,7 +481,7 @@ class Writer:
 
     def leaders(self) -> None:
         for ld in self.d.leaders:
-            a = self.attribs(ld.layer, "dim", ld.color)
+            a = self.attribs(ld.layer, "dim", ld.color, at=ld.text_pos)
             asz = self.snap_asz(ld.arrow_size)
             style = next((n for k, n in self.dim_styles.items() if k[1] == asz), DIM_STYLE)
             ov = self.dim_colors(a)
@@ -465,13 +489,22 @@ class Writer:
                 ov["dimasz"] = asz
             self.msp.add_leader([self.X(v) for v in ld.vertices], dimstyle=style, override=ov, dxfattribs=a)
             self.counts["LEADER"] += 1
-            t = getattr(ld, "text_item", None)
+            t = ld.text_item
             if t is not None:
                 self.text(self.msp, t, layer_kind="dim").dxf.layer = a["layer"]
+            elif ld.text and ld.text.strip():
+                # Fallback when an older path left text without a TextItem.
+                a2 = dict(a)
+                a2.update(style=TEXT_STYLE, insert=self.X(ld.text_pos), rotation=ld.text_rotation)
+                self.msp.add_text(
+                    _dxf_symbols(ld.text), height=self.L(ld.text_height), dxfattribs=a2,
+                )
+                self.counts["TEXT"] += 1
 
     # -- hatches --------------------------------------------------------------------
     def hatch(self, h: Hatch) -> None:
-        a = self.attribs(h.layer, "hatch", h.color)
+        at = h.loops[0][0].start() if h.loops and h.loops[0] else None
+        a = self.attribs(h.layer, "hatch", h.color, at=at)
         hatch = self.msp.add_hatch(dxfattribs={"layer": a["layer"]})
         for loop in h.loops:
             hatch.paths.add_polyline_path(self.bulge_points(loop, True), is_closed=True)
@@ -494,9 +527,10 @@ class Writer:
                 off = (round(off[0], 6), round(off[1], 6))
                 lines.append([round(f.angle, 6), self.X(f.base), off, [round(v * self.s, 6) for v in f.dashes]])
             hatch.set_pattern_fill(h.name, color=aci, angle=0.0, scale=1.0, definition=lines)
-            hatch.dxf.pattern_scale = h.pattern_scale * self.s if h.name.startswith("ANSI") else 1.0
-            if h.name.startswith("ANSI"):
-                hatch.dxf.pattern_angle = (h.families[0].angle - 45) % 360
+            named = h.name != "USER"
+            hatch.dxf.pattern_scale = h.pattern_scale * self.s if named else 1.0
+            if named:
+                hatch.dxf.pattern_angle = h.pattern_angle
             if "true_color" in ca:
                 hatch.dxf.true_color = ca["true_color"]
         self.counts["HATCH"] += 1
@@ -537,7 +571,7 @@ class Writer:
                     blk.add_attdef("轴号", (0, 0), dxfattribs={**ta, "prompt": "轴号"}).set_placement(
                         (0, 0), align=TextEntityAlignment.MIDDLE_CENTER)
                 made[key] = name
-            a = self.attribs(BUBBLE_LAYER, "geometry", b.style.color)
+            a = self.attribs(BUBBLE_LAYER, "geometry", b.style.color, at=b.center)
             ref = self.msp.add_blockref(name, self.X(b.center), dxfattribs=a)
             if sl:
                 num, den = b.label.split("/", 1)
@@ -572,7 +606,9 @@ class Writer:
             for h in d.hatches:
                 self.hatch(h)
         for ins in d.inserts:
-            a = {"layer": self.layer_name(ins.layer, "geometry", ins.style), "rotation": ins.rotation}
+            a = {"layer": self.layer_name(ins.layer, "geometry", ins.style, at=ins.insert), "rotation": ins.rotation}
+            if self.plan is not None and ins.style is not None:
+                self._layer_usage[a["layer"]][color_key(ins.style.color)] += 1
             self.msp.add_blockref(ins.name, self.X(ins.insert), dxfattribs=a)
             self.counts["INSERT"] += 1
 
@@ -614,7 +650,7 @@ class Writer:
         losses = list(getattr(d, "conversion_loss", None) or [])
         if not note and not views:
             return
-        layer = "PDF_来源"
+        layer = self.layer_name(SOURCE, "geometry")
         self._layer_usage[layer][(0.15, 0.15, 0.15)] += 1
         appid = "PDF2CAD"
         if appid not in self.doc.appids:
@@ -651,7 +687,7 @@ class Writer:
                     (1000, note[:250]),
                     *[(1000, loss[:250]) for loss in losses[:12]],
                 ])
-        view_layer = "PDF_视图"
+        view_layer = self.layer_name(VIEWS, "geometry")
         self._layer_usage[view_layer][(0.0, 0.4, 0.8)] += 1
         for i, v in enumerate(views):
             box = v.get("bbox_mm") or v.get("bbox")
@@ -697,6 +733,13 @@ class Writer:
                 continue
             if name not in self.doc.layers:
                 self.doc.layers.add(name)
+            if self.plan is not None and name in self.plan.specs:
+                layer = self.doc.layers.get(name)
+                aci, plot = self.plan.specs[name]
+                layer.color = aci
+                layer.dxf.plot = int(plot)
+                layer.description = ROLE_TAG + self.plan.used[name]
+                continue
             common = usage.most_common(1)[0][0]
             ca = color_attribs(common)
             layer = self.doc.layers.get(name)
@@ -704,9 +747,10 @@ class Writer:
                 layer.color = ca["color"]
             elif "true_color" in ca:
                 layer.rgb = tuple(int(round(v * 255)) for v in common)  # type: ignore[union-attr]
-        for name in {self.layer_name(i.layer, "geometry", i.style) for i in self.d.inserts}:
-            if name not in self.doc.layers:
-                self.doc.layers.add(name)
+        if self.plan is None:
+            for name in {self.layer_name(i.layer, "geometry", i.style) for i in self.d.inserts}:
+                if name not in self.doc.layers:
+                    self.doc.layers.add(name)
         self._colors_bylayer()
 
     def _finish_draw_order(self) -> None:
