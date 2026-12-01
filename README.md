@@ -100,6 +100,8 @@ print(result.report.recognized)
 uv run pytest
 ```
 
+GitHub 上每次 `push` 和 `pull_request` 会跑 `.github/workflows/ci.yml`（`uv sync` + `pytest`）。
+
 `examples/sample.pdf` 是示例图纸（安装板，1:2），`examples/sample.dxf` 是它的转换结果。重新生成示例：`uv run python -m pdf2cad.sample examples/sample.pdf`。
 
 ## 工作原理
