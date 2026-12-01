@@ -119,7 +119,9 @@ def _families(lines: list[Shape], min_lines: int) -> list[list[Shape]]:
     """Split parallel same-style lines into clusters of evenly spaced lines."""
     if len(lines) < min_lines:
         return []
-    ang = line_angle(lines[0].segs[0].start(), lines[0].segs[0].end())
+    # Lines in a group differ by up to a degree; short ones are the least precise.
+    ref = max(lines, key=lambda s: s.segs[0].length)  # type: ignore[union-attr]
+    ang = line_angle(ref.segs[0].start(), ref.segs[0].end())
     r = math.radians(ang)
     u = (math.cos(r), math.sin(r))
     n = (-u[1], u[0])
@@ -494,6 +496,34 @@ def _rebuild(loops: list[list[Seg]]):
     return area
 
 
+def _pattern_hatch(fam: list[Shape], style: Style, loops: list[Shape]) -> Hatch | None:
+    ref = max(fam, key=lambda s: s.segs[0].length)  # type: ignore[union-attr]
+    pts = _endpoints(fam)
+    r = math.radians(line_angle(ref.segs[0].start(), ref.segs[0].end()))
+    u = (math.cos(r), math.sin(r))
+    n = (-u[1], u[0])
+    mids = [((s.segs[0].start()[0] + s.segs[0].end()[0]) / 2, (s.segs[0].start()[1] + s.segs[0].end()[1]) / 2) for s in fam]
+    offs = sorted({round(dot(m, n), 4) for m in mids})
+    diffs = sorted(b - a for a, b in zip(offs, offs[1:]) if b - a > 0.02)
+    spacing = diffs[len(diffs) // 2]
+    strips = _boundary_from_strips(fam, u, spacing)
+    boundary = _boundary_from_loops(pts, loops) or _boundary_from_hull(pts) or _boundary_from_sweep(fam, u)
+    if boundary is not None and strips is not None:
+        # A drawn outline that also takes in unhatched ground is the wrong one.
+        extra = _rebuild(boundary).difference(_rebuild(strips).buffer(spacing))
+        if extra.area > 0.03 * _rebuild(strips).area + 4 * spacing * spacing:
+            boundary = None
+    boundary = boundary or strips
+    if boundary is None:
+        return None
+    h = Hatch(
+        loops=boundary, solid=False, color=style.color, layer=style.layer,
+        families=[HatchFamily(math.degrees(r) % 180, ref.segs[0].start(), spacing)],
+    )
+    h.line_width = style.width  # type: ignore[attr-defined]
+    return h
+
+
 def recognize_pattern(d: Drawing, consumed: set[int], min_lines: int = 4) -> None:
     lines = [
         s for s in d.shapes
@@ -509,49 +539,35 @@ def recognize_pattern(d: Drawing, consumed: set[int], min_lines: int = 4) -> Non
         a = line_angle(s.segs[0].start(), s.segs[0].end()) % 180
         pid = s.path_id if per_path[s.path_id] >= min_lines else -1
         by_src[(s.style, pid)].append((a, s))
-    groups: dict[tuple, list[Shape]] = {}
-    for (style, pid), items in by_src.items():
-        for k, cluster in enumerate(_angle_clusters(items)):
-            groups[(style, k, pid)] = cluster
     loops = [
         s for s in d.shapes
         if s.id not in consumed and s.closed and (len(s.segs) > 1 or s.is_circle)
     ]
 
     found: list[tuple[Hatch, list[Shape], list[Seg] | None]] = []
-    split: list[tuple[Style, list[Shape]]] = []
-    for (style, _ang, pid), group in groups.items():
-        # Keep areas apart so their spacings do not interleave; one path may carry every
-        # small hatch of a layer across the sheet.
-        parts = _components(group, 5.0)
-        split.extend((style, g) for g in parts)
-    for style, group in split:
-        for fam in _families(group, min_lines):
-            pts = _endpoints(fam)
-            r = math.radians(line_angle(fam[0].segs[0].start(), fam[0].segs[0].end()))
-            u = (math.cos(r), math.sin(r))
-            n = (-u[1], u[0])
-            offs = sorted({round(dot(s.segs[0].start(), n), 4) for s in fam})
-            diffs = sorted(b - a for a, b in zip(offs, offs[1:]) if b - a > 0.02)
-            spacing = diffs[len(diffs) // 2]
-            strips = _boundary_from_strips(fam, u, spacing)
-            boundary = _boundary_from_loops(pts, loops) or _boundary_from_hull(pts) or _boundary_from_sweep(fam, u)
-            if boundary is not None and strips is not None:
-                # A drawn outline that also takes in unhatched ground is the wrong one.
-                extra = _rebuild(boundary).difference(_rebuild(strips).buffer(spacing))
-                if extra.area > 0.03 * _rebuild(strips).area + 4 * spacing * spacing:
-                    boundary = None
-            boundary = boundary or strips
-            if boundary is None:
-                continue
-            base = fam[0].segs[0].start()
-            angle = math.degrees(r) % 180
-            h = Hatch(
-                loops=boundary, solid=False, color=style.color, layer=style.layer,
-                families=[HatchFamily(angle, base, spacing)],
-            )
-            h.line_width = style.width  # type: ignore[attr-defined]
-            found.append((h, fam, boundary[0]))
+    used: set[int] = set()
+    # Exact half-degree bins first; then what is left, with the scatter of short lines
+    # whose rounded coordinates tilt them by up to a degree.
+    def take(parts, style):
+        for part in parts:
+            for fam in _families(part, min_lines):
+                h = _pattern_hatch(fam, style, loops)
+                if h is not None:
+                    found.append((h, fam, h.loops[0]))
+                    used.update(s.id for s in fam)
+
+    for (style, pid), items in by_src.items():
+        for group in _angle_bins(items):
+            # Lines from separate paths: keep areas apart so their spacings do not interleave.
+            take([group] if pid != -1 else _components(group, 5.0), style)
+    for (style, _pid), items in by_src.items():
+        left = [(a, s) for a, s in items if s.id not in used]
+        if len(left) < min_lines:
+            continue
+        angle = {s.id: a for a, s in left}
+        for area in _components([s for _a, s in left], 5.0):
+            if len(area) >= min_lines:
+                take(_angle_chains([(angle[s.id], s) for s in area]), style)
 
     # Cross hatching: two families with the same boundary become one pattern.
     merged: list[tuple[Hatch, list[Shape]]] = []
@@ -573,22 +589,29 @@ def recognize_pattern(d: Drawing, consumed: set[int], min_lines: int = 4) -> Non
 ANGLE_TOL = 1.0
 
 
-def _angle_clusters(items: list[tuple[float, Shape]]) -> list[list[Shape]]:
-    """Group lines by direction, each joining the busiest half-degree bin within ANGLE_TOL.
-
-    Short hatch lines with rounded PDF coordinates scatter by about a degree around the
-    pattern angle; plain 0.5° bins would split one hatch in two.
-    """
-    count: dict[float, int] = defaultdict(int)
-    for a, _s in items:
-        count[round(a * 2) / 2 % 180] += 1
-    steps = [k / 2 for k in range(-int(ANGLE_TOL * 2), int(ANGLE_TOL * 2) + 1)]
+def _angle_bins(items: list[tuple[float, Shape]]) -> list[list[Shape]]:
     out: dict[float, list[Shape]] = defaultdict(list)
     for a, s in items:
-        own = round(a * 2) / 2
-        best = max(((own + st) % 180 for st in steps), key=lambda b: (count.get(b, 0), -angle_diff(b, a)))
-        out[best].append(s)
+        out[round(a * 2) / 2 % 180].append(s)
     return list(out.values())
+
+
+def _angle_chains(items: list[tuple[float, Shape]]) -> list[list[Shape]]:
+    """Lines of one small area whose directions step by less than ANGLE_TOL, 0° next to 180°.
+
+    Short hatch lines with rounded PDF coordinates scatter by about a degree around the
+    pattern angle, so half-degree bins split them.
+    """
+    items = sorted(items, key=lambda x: x[0])
+    chains: list[list[tuple[float, Shape]]] = []
+    for a, s in items:
+        if chains and a - chains[-1][-1][0] <= ANGLE_TOL:
+            chains[-1].append((a, s))
+        else:
+            chains.append([(a, s)])
+    if len(chains) > 1 and chains[0][0][0] + 180 - chains[-1][-1][0] <= ANGLE_TOL:
+        chains[0] = chains.pop() + chains[0]
+    return [[s for _a, s in c] for c in chains]
 
 
 def _same_loop(a: list[Seg], b: list[Seg]) -> bool:
@@ -642,42 +665,72 @@ def _extend(line, by: float):
     return LineString(c)
 
 
-def _faces(seed, lines, tree, slack: float):
+def _faces(seed, lines, tree, slack: float, angles: tuple[float, ...] = ()):
     from shapely.geometry import box
     from shapely.ops import polygonize, unary_union
 
     x0, y0, x1, y1 = seed.bounds
     m = GAP + 2 * slack + 0.1 * max(x1 - x0, y1 - y0)
     near = [lines[i] for i in tree.query(box(x0 - m, y0 - m, x1 + m, y1 + m))]
+    if angles:
+        # Stray pieces of the pattern itself (corner stubs left out of the family).
+        inner = seed.buffer(slack)
+        near = [ln for ln in near if not (_parallel(ln, angles) and inner.contains(ln))]
     if not near:
         return []
     noded = unary_union([_extend(ln, GAP) for ln in near])
     return list(polygonize(noded))
 
 
-def _snap_region(seed, lines, tree, slack: float):
+def _parallel(ln, angles: tuple[float, ...]) -> bool:
+    c = list(ln.coords)
+    if len(c) != 2:
+        return False
+    a = line_angle(c[0], c[1])
+    return any(angle_diff(a, b) <= 2 * ANGLE_TOL for b in angles)
+
+
+def _snap_region(seed, lines, tree, slack: float, angles: tuple[float, ...] = ()):
     """The union of drawn regions the fill covers, plus any fill no drawn region explains.
 
-    `slack` is how far the fill's own outline may stray from the true edge (half a pattern
-    spacing for line hatches): leftover fill within it of a chosen region is dropped.
+    `slack` is how far the fill's own outline may stray from the true edge (pattern
+    spacing for line hatches); thinner leftovers along a chosen region are dropped.
+    None when the drawn edges do not explain the fill.
     """
+    from shapely.errors import GEOSException
+    from shapely.validation import make_valid
+
+    try:
+        return _snap(make_valid(seed), lines, tree, slack, angles)
+    except GEOSException:
+        return None
+
+
+def _snap(seed, lines, tree, slack: float, angles: tuple[float, ...]):
     from shapely.ops import unary_union
 
     picked = []
-    for f in _faces(seed, lines, tree, slack):
-        if f.area <= 1e-6:
+    # Symbols drawn inside the fill (aggregate marks, column crosses) close small regions
+    # of their own; they say nothing about the fill's edge.
+    least = 4 * slack * slack
+    for f in _faces(seed, lines, tree, slack, angles):
+        if f.area <= least or not f.is_valid:
             continue
         if f.intersection(seed).area >= COVER * f.area:
             picked.append(f)
     if not picked:
         return None
     region = unary_union(picked)
+    if region.intersection(seed).area < 0.5 * seed.area:
+        return None
     r = max(slack, GAP)
-    rest = seed.difference(region.buffer(slack, join_style=2)).buffer(-r, join_style=2).buffer(r, join_style=2)
+    rest = seed.difference(region)
+    rest = rest.buffer(-r, join_style=2).buffer(r, join_style=2).intersection(seed).difference(region)
     keep = [p for p in getattr(rest, "geoms", [rest]) if p.area > r * r * 4]
     if keep:
         region = unary_union([region, *keep])
-    return region.buffer(0)
+    # Regions that share an edge differ in the last digits; close the hairline between them.
+    return region.buffer(0.005, join_style=2).buffer(-0.005, join_style=2)
 
 
 def fit_regions(d: Drawing, consumed: set[int]) -> None:
@@ -710,7 +763,8 @@ def fit_regions(d: Drawing, consumed: set[int]) -> None:
             continue
         slack = max(f.spacing for f in h.families) if h.families else GAP
         seed = _fill_holes(seed, 16 * slack * slack)
-        region = _snap_region(seed, lines, tree, slack) if lines else None
+        angles = tuple(f.angle for f in h.families)
+        region = _snap_region(seed, lines, tree, slack, angles) if lines else None
         out.extend(_split(h, region) if region is not None else [h])
     for (_color, _layer), items in solids.items():
         base = items[0][0]
@@ -766,7 +820,7 @@ def _dot_hatches(loops: list[list[Seg]], color, layer, lines, tree) -> list[Hatc
         if fam is None:
             leftover.extend(p[2] for p in comp)
             continue
-        hx, hy = -fam.dashes[1] / 2, fam.spacing / 2
+        hx, hy = -fam.dashes[1] * 0.55, fam.spacing * 0.55
         seed = unary_union([box(x - hx, y - hy, x + hx, y + hy) for x, y, _ in comp])
         region = _snap_region(seed, lines, tree, max(hx, hy) * 2) if lines else None
         h = Hatch(loops=[], solid=False, color=color, layer=layer, families=[fam], name="USER")
@@ -826,6 +880,20 @@ def _dot_lattice(comp: list) -> HatchFamily | None:
         if abs((yb - ya) - spacing) <= 0.1 * spacing:
             shifts.append((b[0][0] - a[0][0]) % period)
     shift = median(shifts) if shifts else 0.0
+    # The error of a measured shift adds up row after row; CAD lattices use round fractions.
+    for frac in (0, 1 / 2, 1 / 3, 2 / 3, 1 / 4, 3 / 4, 1):
+        if abs(shift - frac * period) <= 0.05 * period:
+            shift = frac * period % period
+            break
+    on = 0
+    for x, y, _lp in comp:
+        k = round((y - y0) / spacing)
+        e = (x - x0 - k * shift) % period
+        if abs(y - y0 - k * spacing) <= 0.1 * spacing and min(e, period - e) <= 0.1 * period:
+            on += 1
+    # Stipple (sand, concrete) is random; only a true lattice is a DOTS pattern.
+    if on < 0.85 * len(comp):
+        return None
     return HatchFamily(0.0, (x0, y0), spacing, shift, (0.0, -period))
 
 

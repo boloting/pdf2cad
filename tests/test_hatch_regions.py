@@ -56,7 +56,7 @@ def _diagonals(d, ids, x0, y0, x1, y1, spacing, jitter=0.0):
         seg = ln.intersection(area)
         if not seg.is_empty and seg.length > 1e-6:
             (ax, ay), (bx, by) = list(seg.coords)[0], list(seg.coords)[-1]
-            j = jitter if k % 2 else -jitter
+            j = jitter * ((k * 7) % 3 - 1)
             _line(d, ids, (ax, ay + j), (bx, by), THIN)
         c += spacing * math.sqrt(2)
         k += 1
