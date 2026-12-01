@@ -17,6 +17,7 @@ from .model import Arc, Bezier, Color, Drawing, Hatch, Line, Shape, Style
 
 TEXT_STYLE = "PDF_TEXT"
 REVIEW_LAYER = "PDF_文字_待核对"
+DIM_REVIEW_LAYER = "PDF_标注_待核对"
 _CJK = re.compile(r"[\u3000-\u9fff\uff00-\uffef]")
 DIM_STYLE = "PDF"
 
@@ -406,7 +407,8 @@ class Writer:
 
     def linear_dims(self) -> None:
         for dim in self.d.linear_dims:
-            a = self.attribs(dim.layer, "dim", dim.color)
+            layer = DIM_REVIEW_LAYER if dim.review else dim.layer
+            a = self.attribs(layer, "dim", dim.color)
             text, ov = self.dim_text(dim.text, dim.measured * self.s)
             ov.update(self.dim_colors(a))
             if not getattr(dim, "ext1", True):
@@ -587,6 +589,7 @@ class Writer:
         self.linear_dims()
         self.radial_dims()
         self.leaders()
+        self._provenance()
         self._finish_layers()
         self._finish_draw_order()
 
@@ -597,6 +600,96 @@ class Writer:
         doc.set_modelspace_vport(height=h * 1.05, center=(w / 2, h / 2))
         self.block_entity_counts = block_counts
         return doc
+
+    def _provenance(self) -> None:
+        """Stamp the sheet as PDF-derived and record one summary per view.
+
+        The closed polyline is what pdf2cad-check uses to measure each view on
+        its own. The words sit just to the right of the sheet so they are not
+        picked up as walls.
+        """
+        d = self.d
+        note = getattr(d, "provenance", "") or ""
+        views = list(getattr(d, "view_meta", None) or [])
+        losses = list(getattr(d, "conversion_loss", None) or [])
+        if not note and not views:
+            return
+        layer = "PDF_来源"
+        self._layer_usage[layer][(0.15, 0.15, 0.15)] += 1
+        appid = "PDF2CAD"
+        if appid not in self.doc.appids:
+            self.doc.appids.add(appid)
+        x = d.width + 4.0
+        y = d.height - 4.0
+        lines = [note] if note else []
+        sheet = getattr(d, "sheet_meta", None) or {}
+        if sheet:
+            sc = sheet.get("scale")
+            lines.append(
+                f"专业 {sheet.get('discipline', '')}  图别 {sheet.get('sheet_type', '')}"
+                + (f"  1:{sc:g}" if isinstance(sc, (int, float)) and sc else "")
+                + f"  置信度 {float(sheet.get('confidence') or 0):.0%}"
+            )
+        for loss in losses[:6]:
+            lines.append("损失: " + loss)
+        height = self.L(2.4)
+        for i, line in enumerate(lines):
+            if not line:
+                continue
+            ent = self.msp.add_text(
+                line[:180],
+                height=height,
+                dxfattribs={
+                    "layer": layer, "style": TEXT_STYLE, "color": 8,
+                    "insert": self.X((x, y - i * 4.0)),
+                },
+            )
+            self.counts["TEXT"] += 1
+            if i == 0 and note:
+                ent.set_xdata(appid, [
+                    (1000, "PDF2CAD_PROVENANCE"),
+                    (1000, note[:250]),
+                    *[(1000, loss[:250]) for loss in losses[:12]],
+                ])
+        view_layer = "PDF_视图"
+        self._layer_usage[view_layer][(0.0, 0.4, 0.8)] += 1
+        for i, v in enumerate(views):
+            box = v.get("bbox_mm") or v.get("bbox")
+            if not box or len(box) != 4:
+                continue
+            x0, y0, x1, y1 = (float(c) for c in box)
+            frame = self.msp.add_lwpolyline(
+                [self.X((x0, y0)), self.X((x1, y0)), self.X((x1, y1)), self.X((x0, y1))],
+                close=True,
+                dxfattribs={"layer": view_layer, "color": 4},
+            )
+            sc = v.get("scale") or 0
+            title = (v.get("title") or "")[:80]
+            evidence = "；".join(v.get("evidence") or [])[:240]
+            frame.set_xdata(appid, [
+                (1000, "PDF2CAD_VIEW"),
+                (1070, int(v.get("index") or i + 1)),
+                (1000, title or "-"),
+                (1000, str(v.get("discipline") or "")[:40]),
+                (1000, str(v.get("sheet_type") or "")[:40]),
+                (1040, float(sc or 0)),
+                (1040, float(v.get("confidence") or 0)),
+                (1000, evidence or "-"),
+            ])
+            summary = (
+                f"视图{v.get('index', i + 1)} {title} | {v.get('discipline', '')} | "
+                f"{v.get('sheet_type', '')} | 1:{float(sc):g} | "
+                f"置信度 {float(v.get('confidence') or 0):.0%}"
+            )
+            self.msp.add_text(
+                summary[:180],
+                height=height,
+                dxfattribs={
+                    "layer": view_layer, "style": TEXT_STYLE, "color": 4,
+                    "insert": self.X((x, y - (len(lines) + 1 + i) * 4.0)),
+                },
+            )
+            self.counts["TEXT"] += 1
 
     def _finish_layers(self) -> None:
         for name, usage in self._layer_usage.items():
