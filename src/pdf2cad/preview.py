@@ -88,7 +88,7 @@ def _render(doc: DXFDocument, width_mm: float, height_mm: float, scale: float, h
     ctx = RenderContext(doc)
     backend = svg.SVGBackend()
     cfg = config.Configuration(
-        background_policy=config.BackgroundPolicy.WHITE,
+        background_policy=config.BackgroundPolicy.WHITE if highlight else config.BackgroundPolicy.BLACK,
         color_policy=config.ColorPolicy.COLOR,
         lineweight_policy=config.LineweightPolicy.ABSOLUTE,
         lineweight_scaling=1.0,
@@ -112,7 +112,8 @@ def _render(doc: DXFDocument, width_mm: float, height_mm: float, scale: float, h
         backend.finalize()
     else:
         props = LayoutProperties.from_layout(msp)
-        props.set_colors("#ffffff")
+        # Layer colours (yellow titles, cyan notes) are picked for CAD's dark model space.
+        props.set_colors("#000000")
         frontend.draw_layout(msp, layout_properties=props)
     page = layout.Page(width_mm, height_mm, layout.Units.mm, margins=layout.Margins.all(0))
     settings = layout.Settings(fit_page=True, min_stroke_width=0.08, max_stroke_width=0.004)
