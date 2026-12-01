@@ -121,7 +121,12 @@ def dedupe_lines(d: Drawing, consumed: set[int]) -> int:
 
 
 def strips_to_lines(d: Drawing, consumed: set[int]) -> int:
-    """Turn long thin filled rectangles (heavy lines exported as outlines) back into lines."""
+    """Turn long thin filled rectangles (heavy lines exported as outlines) back into lines.
+
+    Short bars (index-symbol rules, section marks) only count when they are not a fill
+    between two drawn lines, such as a thin solid-filled partition.
+    """
+    edges = None
     n = 0
     for s in d.shapes:
         if s.id in consumed or s.fill is None or not s.closed:
@@ -142,10 +147,18 @@ def strips_to_lines(d: Drawing, consumed: set[int]) -> int:
             continue
         k = 0 if sides[0] < sides[1] else 1
         w, length = sides[k], sides[k + 1]
-        if w <= 0 or w > 0.8 or length < 3.0 or length / w < 12:
+        if w <= 0 or w > 0.8:
             continue
         a = ((pts[k][0] + pts[k + 1][0]) / 2, (pts[k][1] + pts[k + 1][1]) / 2)
         b = ((pts[k + 2][0] + pts[(k + 3) % 4][0]) / 2, (pts[k + 2][1] + pts[(k + 3) % 4][1]) / 2)
+        if length < 3.0 or length / w < 12:
+            if w > 0.5 or length < 1.0 or length / w < 5:
+                continue
+            if edges is None:
+                edges = _stroke_index(d, consumed)
+            longs = [(pts[(k + 1) % 4], pts[(k + 2) % 4]), (pts[(k + 3) % 4], pts[k])]
+            if all(_on_edges(p, q, *edges) for p, q in longs):
+                continue
         s.segs = [Line(a, b)]
         s.closed = False
         s.style = Style(s.style.layer, s.fill, round(w, 2), s.style.dashes)
@@ -153,6 +166,33 @@ def strips_to_lines(d: Drawing, consumed: set[int]) -> int:
         s.stroke = True
         n += 1
     return n
+
+
+def _stroke_index(d: Drawing, consumed: set[int]):
+    from shapely.geometry import LineString
+    from shapely.strtree import STRtree
+
+    lines = []
+    for s in d.shapes:
+        if s.id in consumed or not s.stroke:
+            continue
+        for g in s.segs:
+            fl = g.flatten()
+            if len(fl) >= 2:
+                lines.append(LineString(fl))
+    return lines, STRtree(lines)
+
+
+def _on_edges(p, q, lines, tree, tol: float = 0.05) -> bool:
+    """Most of segment p-q runs along drawn strokes."""
+    from shapely.geometry import LineString
+    from shapely.ops import unary_union
+
+    seg = LineString([p, q])
+    near = [lines[i].buffer(tol) for i in tree.query(seg.buffer(tol))]
+    if not near:
+        return False
+    return seg.difference(unary_union(near)).length <= 0.2 * seg.length
 
 
 def detect_scale(d: Drawing) -> float | None:
@@ -233,6 +273,7 @@ def convert_page(doc: pymupdf.Document, opts: Options) -> Result:
     if opts.hatches:
         hatch.recognize_solid(d, consumed)
         hatch.recognize_pattern(d, consumed, opts.min_hatch_lines)
+        hatch.fit_regions(d, consumed)
         if d.hatches and getattr(d, "fills_under_content", False):
             warnings.append(
                 "原图填充画在墙线、文字下面（内容可见），已把填充放到显示底层，避免盖住图纸。"

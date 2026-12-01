@@ -262,6 +262,7 @@ class Hatch:
     families: list[HatchFamily] = field(default_factory=list)
     name: str = "SOLID"
     pattern_scale: float = 1.0
+    pattern_angle: float = 0.0  # rotation of a named pattern from its standard definition
 
 
 @dataclass
